@@ -48,9 +48,24 @@ func runLedgerTests() throws {
         let file = try FileHandle(forWritingTo: url); defer { try? file.close() }
         try file.seekToEnd(); try file.write(contentsOf: Data((lines.joined(separator: "\n") + "\n").utf8))
     }
+    let chunkSize = 71
     func fixture(_ name: String) throws -> (URL, TokenUsageScanner) {
         let dir = root.appendingPathComponent(name); try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        return (dir.appendingPathComponent("rollout.jsonl"), TokenUsageScanner(roots: [.init(source: .codex, directory: dir, identityScope: name)], readChunkSize: 71))
+        return (dir.appendingPathComponent("rollout.jsonl"), TokenUsageScanner(roots: [.init(source: .codex, directory: dir, identityScope: name)], readChunkSize: chunkSize))
+    }
+    for offset in -1...1 {
+        let (file, scanner) = try fixture("line-boundary-\(offset)")
+        let first = try [meta(), turn(), record("first")].joined(separator: "\n")
+        let padding = String(repeating: " ", count: 128 * chunkSize + offset - first.utf8.count)
+        try (first + padding + "\n\n" + record("second", n: 35)).write(to: file, atomically: false, encoding: .utf8)
+        let initial = scanner.scan(now: now)
+        try expect(initial.codex.totalTokens == 100 && initial.health.incompleteLines == 1,
+                   "LF at chunk offset \(offset) completes the long record but not the final fragment")
+        try append(file, ["", record("third", n: 7)])
+        let completed = scanner.scan(now: now)
+        try expect(completed.codex.requests == 3 && completed.codex.totalTokens == 142
+                   && completed.health.incompleteLines == 0 && completed.codex == scanner.scan(now: now, rebuild: true).codex,
+                   "finishing the fragment and adding a record agrees with rebuilding at offset \(offset)")
     }
     do {
         let (file, scanner) = try fixture("turn-start-tier")

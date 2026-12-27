@@ -549,16 +549,19 @@ public final class TokenUsageScanner {
                 let chunk = try file.read(upToCount: Int(min(UInt64(readChunkSize), remaining))) ?? Data()
                 guard !chunk.isEmpty else { throw ScanError.changedWhileReading }
                 remaining -= UInt64(chunk.count)
+                // The saved prefix has no LF. Search only new bytes but parse from the line's start.
+                var search = buffer.endIndex
                 buffer.append(chunk)
                 var start = buffer.startIndex
-                while let newline = nextNewline(in: buffer, from: start) {
-                    let line = Data(buffer[start..<newline])
+                while let newline = nextNewline(in: buffer, from: search) {
+                    let line = buffer[start..<newline]
                     if root.source == .codex { _ = cursor.parser.event(fromLine: line) }
                     else if let event = ClaudeTranscriptParser.event(fromLine: line) { cursor.claude.append(event) }
                     start = buffer.index(after: newline)
+                    search = start
                 }
                 if start > buffer.startIndex {
-                    let complete = Data(buffer[..<start])
+                    let complete = buffer[..<start]
                     cursor.hasher.update(data: complete); cursor.offset += UInt64(complete.count)
                     if cursor.head.count < 4096 { cursor.head.append(complete.prefix(4096 - cursor.head.count)) }
                     if complete.count >= 4096 { cursor.tail = Data(complete.suffix(4096)) }
