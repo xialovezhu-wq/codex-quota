@@ -69,11 +69,6 @@ func runTests() throws {
     try expect(expiredSnapshot.limitingWindow?.isExpired(at: now) == true, "expired reset")
 
     var lines = JSONLineBuffer()
-    try expect(lines.append(Data("{\"id\":1".utf8)).isEmpty, "fragment must buffer")
-    let split = lines.append(Data("}\n{\"method\":\"updated\"}\npartial".utf8))
-    try expect(split.count == 2, "coalesced JSONL must split")
-    try expect(String(data: lines.append(Data("-line\n".utf8))[0], encoding: .utf8) == "partial-line", "fragment must reassemble")
-
     let sliced = Data("xx\nfirst\n\nsecond\r\ntail".utf8).dropFirst(2)
     try expect(lines.append(sliced) == [Data("first".utf8), Data("second\r".utf8)], "ignore empty lines and preserve CR on sliced input")
     try expect(lines.append(Data()).isEmpty, "empty input leaves the partial line intact")
@@ -85,6 +80,11 @@ func runTests() throws {
     _ = lines.append(Data("abandoned".utf8))
     lines.reset()
     try expect(lines.append(Data("fresh\n".utf8)) == [Data("fresh".utf8)], "reset discards the previous connection's tail")
+
+    try expect(lines.append(Data("{\"id\":1".utf8)).isEmpty, "fragment must buffer")
+    let split = lines.append(Data("}\n{\"method\":\"updated\"}\npartial".utf8))
+    try expect(split.count == 2, "coalesced JSONL must split")
+    try expect(String(data: lines.append(Data("-line\n".utf8))[0], encoding: .utf8) == "partial-line", "fragment must reassemble")
 
     let outbound = try [RPCRequestFactory.initialize(id: 1), RPCRequestFactory.initialized(), RPCRequestFactory.readRateLimits(id: 2)].map(method)
     try expect(outbound == ["initialize", "initialized", "account/rateLimits/read"], "outbound audit")
