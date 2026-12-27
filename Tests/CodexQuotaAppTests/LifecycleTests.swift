@@ -452,17 +452,55 @@ private struct ControlledServer {
 private func usageTimeoutAndPermissionIsolation() async throws {
     for (mode, expected) in [("silent", UsageFetchState.timedOut), ("forbidden", .permissionDenied)] {
         let fake = try ControlledServer(["usage": mode])
-        let provider = CodexAppServerProvider(executableURL: fake.executable, requestTimeout: .milliseconds(120), pollInterval: .milliseconds(80))
+        let requestTimeout: Duration = mode == "forbidden" ? .milliseconds(600) : .milliseconds(120)
+        let provider = CodexAppServerProvider(executableURL: fake.executable, requestTimeout: requestTimeout, pollInterval: .milliseconds(80))
         defer { provider.stop(); try? FileManager.default.removeItem(at: fake.directory) }
         var states: [UsageFetchState] = []
         var quotas = 0
+        var usageAttempts = 0
+        var quotaAtError: Int?
+        var started = 0
+        var identityReady = false
+        var disconnected = false
+        func diagnostics(_ stage: String) -> String {
+            "usage diagnostics mode=\(mode) stage=\(stage) states=\(states.map(\.rawValue)) quotas=\(quotas) usageAttempts=\(usageAttempts) quotaAtError=\(String(describing: quotaAtError)) started=\(started) disconnected=\(disconnected)"
+        }
         provider.onEvent = { event in
-            if case let .usageState(value) = event { states.append(value) }
+            if case .identity = event { identityReady = true }
+            if case .state(.connecting) = event { started += 1 }
+            if case .state(.offline) = event { disconnected = true }
+            if case let .usageState(value) = event {
+                states.append(value)
+                if value == .loading { usageAttempts += 1 }
+                if value == expected, usageAttempts > 0, quotaAtError == nil { quotaAtError = quotas }
+            }
             if case .snapshot = event { quotas += 1 }
         }
         provider.start()
-        try await eventually({ states.contains(expected) && quotas >= 2 }, "usage failure must stay independent from quota polling")
+        let startupDeadline = ContinuousClock.now + .seconds(5)
+        while !identityReady {
+            if ContinuousClock.now >= startupDeadline {
+                print(diagnostics("startup"))
+                throw Failure.assertion("fixture never reached its first account response")
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        do {
+            try await eventually({
+                guard let errorQuota = quotaAtError else { return false }
+                return states.contains(expected) && quotas >= 2 && quotas > errorQuota
+            }, "usage failure must stay independent from quota polling")
+        } catch {
+            let calls = (try? String(contentsOf: fake.directory.appendingPathComponent("calls.jsonl"), encoding: .utf8)) ?? ""
+            print(diagnostics("business") + " calls=\(calls.replacingOccurrences(of: "\\n", with: ";"))")
+            throw error
+        }
         try expect(!states.contains(.signedOut), "permission/timeout is not logout")
+        try expect(!states.contains(.live), "usage request must receive the expected error, not a live response")
+        let calls = try String(contentsOf: fake.directory.appendingPathComponent("calls.jsonl"), encoding: .utf8)
+        let usageCallCount = calls.split(separator: "\n").filter { $0.contains("account/usage/read") }.count
+        try expect(usageAttempts == 1 && usageCallCount == 1, "usage request must be sent once and receive its typed error")
+        try expect(started == 1 && !disconnected, "usage failure must not restart or disconnect the provider")
     }
     let fake = try ControlledServer(["mode": "apiKey"])
     let provider = CodexAppServerProvider(executableURL: fake.executable)
