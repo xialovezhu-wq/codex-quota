@@ -89,6 +89,39 @@ public enum QuotaFormatting {
         return "\(minutes) 分钟"
     }
 
+    // Configure each formatter once. If the system zone changes, calls with
+    // the new zone take the uncached path instead of reusing the old snapshot.
+    private static let labelZone = TimeZone.current
+    private static let labelLocale = Locale(identifier: "zh_CN")
+    enum ResetStyle: String {
+        case sameDay = "HH:mm' 重置'"
+        case otherDay = "EEE HH:mm' 重置'"
+        case compact = "EEE HH:mm"
+    }
+
+    private static let sameDayLabel = labelFormatter(.sameDay, locale: labelLocale, timeZone: labelZone)
+    private static let otherDayLabel = labelFormatter(.otherDay, locale: labelLocale, timeZone: labelZone)
+    private static let compactLabel = labelFormatter(.compact, locale: labelLocale, timeZone: labelZone)
+
+    private static func labelFormatter(_ style: ResetStyle, locale: Locale, timeZone: TimeZone) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.timeZone = timeZone
+        formatter.dateFormat = style.rawValue
+        return formatter
+    }
+
+    static func resetText(for date: Date, style: ResetStyle, locale: Locale, timeZone: TimeZone) -> String {
+        guard locale == labelLocale && timeZone == labelZone else {
+            return labelFormatter(style, locale: locale, timeZone: timeZone).string(from: date)
+        }
+        switch style {
+        case .sameDay: return sameDayLabel.string(from: date)
+        case .otherDay: return otherDayLabel.string(from: date)
+        case .compact: return compactLabel.string(from: date)
+        }
+    }
+
     public static func resetLabel(
         for date: Date,
         now: Date = Date(),
@@ -98,10 +131,7 @@ public enum QuotaFormatting {
     ) -> String {
         var localCalendar = calendar
         localCalendar.timeZone = timeZone
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        formatter.timeZone = timeZone
-        formatter.dateFormat = localCalendar.isDate(date, inSameDayAs: now) ? "HH:mm' 重置'" : "EEE HH:mm' 重置'"
-        return formatter.string(from: date)
+        let sameDay = localCalendar.isDate(date, inSameDayAs: now)
+        return resetText(for: date, style: sameDay ? .sameDay : .otherDay, locale: locale, timeZone: timeZone)
     }
 }
