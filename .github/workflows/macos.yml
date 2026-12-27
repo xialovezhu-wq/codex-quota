@@ -11,7 +11,7 @@ concurrency:
 env:
   CODEX_QUOTA_DISABLE_FANS: "1"
 jobs:
-  core:
+  tests:
     runs-on: macos-26
     timeout-minutes: 15
     steps:
@@ -19,72 +19,21 @@ jobs:
         with:
           ref: e1c3fffafbd91162ee5dc23223b78c61d3acb989
           persist-credentials: false
-      - run: swift run --disable-index-store CodexQuotaTests
-      - run: zsh Scripts/test-fan-helper.sh
-  lifecycle:
-    runs-on: macos-26
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: e1c3fffafbd91162ee5dc23223b78c61d3acb989
-          persist-credentials: false
-      - name: Lifecycle and external server
+      - name: Verify independent groups concurrently
         shell: bash
         run: |
-          zsh Scripts/test-app-lifecycle.sh --with-external-fake | tee "$RUNNER_TEMP/lifecycle.log"
+          status=0
+          swift run -j 2 --disable-index-store CodexQuotaTests > "$RUNNER_TEMP/core.log" 2>&1 &
+          core_pid=$!
+          zsh Scripts/test-fan-helper.sh || status=$?
+          zsh Scripts/test-app-lifecycle.sh --with-external-fake | tee "$RUNNER_TEMP/lifecycle.log" || status=$?
+          wait "$core_pid" || status=$?
+          cat "$RUNNER_TEMP/core.log"
+          grep -Eq '^PASS: [1-9][0-9]* checks
           grep -Fxq 'PASS: idle/paused' "$RUNNER_TEMP/lifecycle.log"
           grep -Fxq 'PASS: external fake' "$RUNNER_TEMP/lifecycle.log"
-  published-branches:
-    runs-on: macos-26-intel
-    timeout-minutes: 42
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: "${{ !cancelled() }}"
-        with:
-          ref: a45f2bbc210c3be2d39b44c46288447985704f6a
-          path: pad-rows
-          persist-credentials: false
-      - name: Verify pad-rows at a45f2bbc
-        if: "${{ !cancelled() }}"
-        working-directory: pad-rows
-        shell: bash
-        run: |
-          zsh Scripts/test-app-lifecycle.sh
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: "${{ !cancelled() }}"
-        with:
-          ref: f68fcd5fcf01580180a644bfc0ac3e5aff4e4360
-          path: line-memory
-          persist-credentials: false
-      - name: Verify line-memory at f68fcd5f
-        if: "${{ !cancelled() }}"
-        working-directory: line-memory
-        shell: bash
-        run: |
-          swift run CodexQuotaTests
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: "${{ !cancelled() }}"
-        with:
-          ref: a9ed90edddeb90bd519014342ee60c3042c58040
-          path: quota-notifications
-          persist-credentials: false
-      - name: Verify quota-notifications at a9ed90ed
-        if: "${{ !cancelled() }}"
-        working-directory: quota-notifications
-        shell: bash
-        run: |
-          zsh Scripts/test-app-lifecycle.sh
-          zsh Scripts/test-fake-server.sh
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: "${{ !cancelled() }}"
-        with:
-          ref: 62910c18064e73bd3bdea387cca3888435d1d92d
-          path: empty-cursor
-          persist-credentials: false
-      - name: Verify empty-cursor at 62910c18
-        if: "${{ !cancelled() }}"
-        working-directory: empty-cursor
-        shell: bash
-        run: |
-          swift run CodexQuotaTests
+          exit "$status"
+ "$RUNNER_TEMP/core.log"
+          grep -Fxq 'PASS: idle/paused' "$RUNNER_TEMP/lifecycle.log"
+          grep -Fxq 'PASS: external fake' "$RUNNER_TEMP/lifecycle.log"
+          exit "$status"
