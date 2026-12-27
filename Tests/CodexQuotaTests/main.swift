@@ -358,8 +358,8 @@ func runScannerTests() throws {
     let resume = try FileHandle(forWritingTo: resumed)
     try resume.seekToEnd()
     try resume.write(contentsOf: Data((claudeLine("resumed", today) + "\n").utf8))
+    try expect(historical.scan(now: now).claude.requests == 1, "discover an old log while its writer is still open")
     try resume.close()
-    try expect(historical.scan(now: now).claude.requests == 1, "discover an append inside an old hidden project")
     try expect(historical.scan(now: now).claude.requests == 1, "only count a resumed request once")
 
     // A fork may appear in a child before the parent's own record. Compare
@@ -378,9 +378,23 @@ func runScannerTests() throws {
                                   options: [.skipsPackageDescendants]).unwrap("enumerate forks")
     let first = try order.compactMap { ($0 as? URL)?.lastPathComponent }.compactMap { outputs[$0] }
         .first.unwrap("find first reply")
-    let forkUsage = TokenUsageScanner(roots: [.init(source: .claude, directory: forks)]).scan(now: now)
+    let forkScanner = TokenUsageScanner(roots: [.init(source: .claude, directory: forks)])
+    let forkUsage = forkScanner.scan(now: now)
     try expect(forkUsage.claude.requests == 1 && forkUsage.claude.outputTokens == first,
                "parallel enumeration preserves the first reply across parent and child directories")
+
+    // Each worker must publish every directory it claims. A sidecar in one
+    // sibling forces reconciliation on filesystems that expose AppleDouble.
+    for i in 1..<12 {
+        let folder = forks.appendingPathComponent("child-\(i)")
+        let file = folder.appendingPathComponent("new.jsonl")
+        try (claudeLine("unique-\(i)", today, output: i) + "\n").write(to: file, atomically: true, encoding: .utf8)
+    }
+    try Data().write(to: forks.appendingPathComponent("child-7/._sidecar"))
+    let reconciled = forkScanner.scan(now: now).claude
+    try expect(reconciled.requests == 12 && reconciled.outputTokens == first + 66,
+               "a sibling requiring fallback must not discard other batches")
+    try expect(forkScanner.scan(now: now).claude == reconciled, "repeated discovery preserves totals")
 
     // Next day: files last modified today are no longer today's usage.
     usage = scanner.scan(now: day.end.addingTimeInterval(60))
