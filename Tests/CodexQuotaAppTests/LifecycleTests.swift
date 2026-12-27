@@ -233,6 +233,19 @@ private func initializationTimeoutAndCancellation() async throws {
 
 @MainActor
 private func eofDetachesReadersOnce() async throws {
+    let pipe = Pipe(), reader = pipe.fileHandleForReading
+    let byte = Data([0x0a])
+    try pipe.fileHandleForWriting.write(contentsOf: byte)
+    try pipe.fileHandleForWriting.close()
+    reader.readabilityHandler = { _ in }
+    defer { reader.readabilityHandler = nil }
+    try expect(CodexAppServerProvider.readStdout(reader) == byte && reader.readabilityHandler != nil,
+               "reading the last byte must keep the reader attached")
+    try expect(CodexAppServerProvider.readStdout(reader) == Data() && reader.readabilityHandler == nil,
+               "the first EOF must detach the reader before delivery")
+    try expect(CodexAppServerProvider.readStdout(reader) == nil,
+               "a queued second EOF must not be delivered")
+
     let fake = try FakeServer(respond: false, exitEarly: true)
     let provider = CodexAppServerProvider(
         executableURL: fake.executable,
