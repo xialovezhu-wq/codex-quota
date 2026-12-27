@@ -354,6 +354,29 @@ func runScannerTests() throws {
     try finish.close()
     try expect(boundary.scan(now: now).claude.requests == 4, "long tail completed and next record counted")
 
+    // Compare incremental reads against parsing complete records directly, independent of chunking.
+    let records = [
+        claudeLine("🌐", today, output: 11),
+        claudeLine("é", today, output: 23),
+        claudeLine("new", today, output: 47)
+    ]
+    let events = try records.map { line in
+        try ClaudeTranscriptParser.event(fromLine: Data(line.utf8)).unwrap("valid reference record")
+    }
+    let readers = [1, 7, 64, 511, 4096].map { size in
+        (size, TokenUsageScanner(roots: [.init(source: .claude, directory: boundaryDir)], readChunkSize: size))
+    }
+    var expected = TokenTally()
+    // CR alone leaves the second record incomplete. Finish it, then truncate to one new record.
+    let partial = records[0] + "\r\n\n" + records[1] + "\r"
+    for (index, contents) in [partial, partial + "\n", records[2] + "\n"].enumerated() {
+        try Data(contents.utf8).write(to: boundaryFile)
+        expected.add(events[index])
+        for (size, reader) in readers {
+            try expect(reader.scan(now: now).claude == expected, "incremental tally for \(size)-byte chunks at step \(index)")
+        }
+    }
+
     // Next day: files last modified today are no longer today's usage.
     usage = scanner.scan(now: day.end.addingTimeInterval(60))
     try expect(usage.claude.requests == 0 && usage.codex.requests == 0 && usage.day != TokenFormatting.beijingDay(for: now), "new Beijing day starts from zero")

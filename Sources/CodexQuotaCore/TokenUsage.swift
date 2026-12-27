@@ -369,23 +369,23 @@ public final class TokenUsageScanner {
             try file.seek(toOffset: cursor.offset)
             var pending = Data()
             while let chunk = try file.read(upToCount: readChunkSize), !chunk.isEmpty {
-                // The buffered prefix was already searched and contains no LF.
-                var searchStart = pending.count
+                // The buffered prefix contains no LF. Search only the new chunk.
+                let prefixCount = pending.count
                 pending.append(chunk)
-                var lineStart = 0
-                pending.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
-                    guard let base = bytes.baseAddress else { return }
-                    while searchStart < bytes.count,
-                          let lf = memchr(base + searchStart, 0x0A, bytes.count - searchStart) {
-                        let newline = base.distance(to: lf)
+                var lineStart = pending.startIndex
+                let chunkStart = lineStart + prefixCount
+                chunk.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                    var searchStart = bytes.startIndex
+                    while let offset = bytes[searchStart...].firstIndex(of: 0x0A) {
+                        let newline = chunkStart + offset
                         consume(line: pending[lineStart..<newline], source: source, cursor: &cursor)
                         lineStart = newline + 1
-                        searchStart = lineStart
+                        searchStart = offset + 1
                     }
                 }
                 // Advance only through complete lines. An unfinished tail is reread next scan.
-                if lineStart > 0 {
-                    cursor.offset += UInt64(lineStart)
+                if lineStart > pending.startIndex {
+                    cursor.offset += UInt64(lineStart - pending.startIndex)
                     pending = Data(pending[lineStart...])
                 }
             }
