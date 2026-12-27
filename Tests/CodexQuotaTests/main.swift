@@ -334,6 +334,101 @@ func runScannerTests() throws {
     usage = scanner.scan(now: now)
     try expect(usage.claude.requests == 3 && usage.codex.requests == 1, "rescans do not double count")
 
+    // A historical directory can gain new activity without changing its contents list.
+    let history = root.appendingPathComponent("history")
+    let included = history.appendingPathComponent("账户 #1/.claude/projects")
+    let package = included.appendingPathComponent("archive.app")
+    try fm.createDirectory(at: package, withIntermediateDirectories: true)
+    let resumed = included.appendingPathComponent("恢复 #1.jsonl")
+    try (claudeLine("old", yesterday) + "\n").write(to: resumed, atomically: true, encoding: .utf8)
+    try fm.setAttributes([.modificationDate: day.start.addingTimeInterval(-60)], ofItemAtPath: resumed.path)
+    for (i, url) in [
+        history.appendingPathComponent("outside.jsonl"),
+        included.appendingPathComponent("outside.JSONL"),
+        package.appendingPathComponent("inside.jsonl")
+    ].enumerated() {
+        try (claudeLine("excluded-\(i)", today) + "\n").write(to: url, atomically: true, encoding: .utf8)
+    }
+    try fm.createSymbolicLink(at: included.appendingPathComponent("link.jsonl"),
+                              withDestinationURL: history.appendingPathComponent("outside.jsonl"))
+    let historical = TokenUsageScanner(roots: [
+        .init(source: .claude, directory: history, requiredPathComponent: "/.claude/projects/")
+    ])
+    try expect(historical.scan(now: now).claude.requests == 0, "filter old files, packages, links and unrelated paths")
+    let resume = try FileHandle(forWritingTo: resumed)
+    try resume.seekToEnd()
+    try resume.write(contentsOf: Data((claudeLine("resumed", today) + "\n").utf8))
+    try expect(historical.scan(now: now).claude.requests == 1, "discover an old log while its writer is still open")
+    try resume.close()
+    try expect(historical.scan(now: now).claude.requests == 1, "only count a resumed request once")
+
+    // A fork may appear in a child before the parent's own record. Compare
+    // the winner to Foundation instead of assuming a filesystem sort order.
+    let forks = root.appendingPathComponent("forks")
+    var outputs: [String: Int64] = [:]
+    for i in 0..<12 {
+        let folder = i == 0 ? forks : forks.appendingPathComponent("child-\(i)")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("reply-\(i).jsonl")
+        try (claudeLine("same", today, output: i + 1) + "\n").write(to: file, atomically: true, encoding: .utf8)
+        outputs[file.lastPathComponent] = Int64(i + 1)
+    }
+    let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
+    let order = try fm.enumerator(at: forks, includingPropertiesForKeys: keys,
+                                  options: [.skipsPackageDescendants]).unwrap("enumerate forks")
+    let first = try order.compactMap { ($0 as? URL)?.lastPathComponent }.compactMap { outputs[$0] }
+        .first.unwrap("find first reply")
+    let forkScanner = TokenUsageScanner(roots: [.init(source: .claude, directory: forks)])
+    let forkUsage = forkScanner.scan(now: now)
+    try expect(forkUsage.claude.requests == 1 && forkUsage.claude.outputTokens == first,
+               "parallel enumeration preserves the first reply across parent and child directories")
+
+    // Each worker must publish every directory it claims. A sidecar in one
+    // sibling forces reconciliation on filesystems that expose AppleDouble.
+    for i in 1..<12 {
+        let folder = forks.appendingPathComponent("child-\(i)")
+        let file = folder.appendingPathComponent("new.jsonl")
+        try (claudeLine("unique-\(i)", today, output: i) + "\n").write(to: file, atomically: true, encoding: .utf8)
+    }
+    try Data().write(to: forks.appendingPathComponent("child-7/._sidecar"))
+    let reconciled = forkScanner.scan(now: now).claude
+    try expect(reconciled.requests == 12 && reconciled.outputTokens == first + 66,
+               "a sibling requiring fallback must not discard other batches")
+    try expect(forkScanner.scan(now: now).claude == reconciled, "repeated discovery preserves totals")
+
+    // Long names make this single directory span multiple 128 KiB attribute batches.
+    // Keep the resumed log in that directory, including while its writer is open.
+    let wide = root.appendingPathComponent("wide")
+    try fm.createDirectory(at: wide, withIntermediateDirectories: true)
+    let prefix = String(repeating: "x", count: 210)
+    let fileCount = 512
+    for i in 0..<fileCount {
+        let file = wide.appendingPathComponent("\(prefix)-\(i).jsonl")
+        try (claudeLine("wide-\(i)", today, output: i + 1) + "\n")
+            .write(to: file, atomically: false, encoding: .utf8)
+    }
+    let dormant = wide.appendingPathComponent("old.jsonl")
+    try (claudeLine("past", yesterday) + "\n").write(to: dormant, atomically: false, encoding: .utf8)
+    try fm.setAttributes([.modificationDate: day.start.addingTimeInterval(-60)], ofItemAtPath: dormant.path)
+    let wideScanner = TokenUsageScanner(roots: [.init(source: .claude, directory: wide)])
+    let initial = wideScanner.scan(now: now).claude
+    let expectedOutput = Int64(fileCount * (fileCount + 1) / 2)
+    try expect(initial.requests == fileCount && initial.outputTokens == expectedOutput,
+               "one directory must yield all attribute batches")
+    let writer = try FileHandle(forWritingTo: dormant)
+    try writer.seekToEnd()
+    try writer.write(contentsOf: Data((claudeLine("open", today, output: 7) + "\n" +
+                                      claudeLine("tail", today, output: 13)).utf8))
+    let openLog = wideScanner.scan(now: now).claude
+    try expect(openLog.requests == fileCount + 1 && openLog.outputTokens == expectedOutput + 7,
+               "count a complete append in the wide directory before close and defer its tail")
+    try writer.write(contentsOf: Data([0x0A]))
+    try writer.close()
+    let complete = wideScanner.scan(now: now).claude
+    try expect(complete.requests == fileCount + 2 && complete.outputTokens == expectedOutput + 20,
+               "count the newly completed tail once")
+    try expect(wideScanner.scan(now: now).claude == complete, "a wide rescan must not double count")
+
     // Next day: files last modified today are no longer today's usage.
     usage = scanner.scan(now: day.end.addingTimeInterval(60))
     try expect(usage.claude.requests == 0 && usage.codex.requests == 0 && usage.day != TokenFormatting.beijingDay(for: now), "new Beijing day starts from zero")
