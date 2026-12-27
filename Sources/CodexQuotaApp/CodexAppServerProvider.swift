@@ -112,20 +112,11 @@ final class CodexAppServerProvider: QuotaProvider {
         let outputReadLock = self.outputReadLock
         outputPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             outputReadLock.lock()
-            let data = handle.availableData
-            if data.isEmpty {
-                // Stop repeated EOF callbacks before the main queue can drain.
-                // A callback already waiting on the lock may arrive after detachment.
-                guard handle.readabilityHandler != nil else {
-                    outputReadLock.unlock()
-                    return
-                }
-                handle.readabilityHandler = nil
-            }
+            defer { outputReadLock.unlock() }
+            guard let data = CodexAppServerProvider.readStdout(handle) else { return }
             DispatchQueue.main.async { [weak self] in
                 self?.consumeStdout(data, generation: activeGeneration)
             }
-            outputReadLock.unlock()
         }
         errorPipe.fileHandleForReading.readabilityHandler = { handle in
             _ = handle.availableData
@@ -352,6 +343,14 @@ final class CodexAppServerProvider: QuotaProvider {
     private func write(_ data: Data) throws {
         guard let inputHandle else { throw ProviderFailure.noInput }
         try inputHandle.write(contentsOf: data)
+    }
+
+    nonisolated static func readStdout(_ handle: FileHandle) -> Data? {
+        let data = handle.availableData
+        guard data.isEmpty else { return data }
+        guard handle.readabilityHandler != nil else { return nil }
+        handle.readabilityHandler = nil
+        return data
     }
 
     private func sanitizedSourceVersion(_ userAgent: String) -> String {
