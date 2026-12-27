@@ -1,32 +1,53 @@
 import Darwin
 import Foundation
+import os
 
 /// Walk every directory, including historical ones. A resumed session changes the
 /// file's mtime without necessarily changing its parent's mtime. Avoid allocating
 /// URLs for old files by filtering the kernel's packed directory records first.
 enum UsageDirectory {
-    private enum Entry {
+    private enum Entry: Sendable {
         case directory(URL)
         case file(String, UInt64)
     }
 
     static func files(in root: TokenUsageScanner.Root, since start: Date) -> [(String, UInt64)]? {
-        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 128 * 1024, alignment: 8)
-        defer { buffer.deallocate() }
+        // Read one level at a time. Each worker has its own scratch storage
+        // and publishes complete directories to independent result slots.
+        let limit = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 8))
+        var level = [root.directory]
+        var tree: [URL: [Entry]] = [:]
+        while !level.isEmpty {
+            let directories = level
+            let workers = min(limit, directories.count)
+            let results = directories.map { _ in OSAllocatedUnfairLock<[Entry]?>(initialState: nil) }
+            DispatchQueue.concurrentPerform(iterations: workers) { worker in
+                let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 128 * 1024, alignment: 8)
+                defer { buffer.deallocate() }
+                for i in stride(from: worker, to: directories.count, by: workers) {
+                    var entries: [Entry] = []
+                    guard list(directories[i], root: root, start: start, buffer: buffer, into: &entries) else { return }
+                    results[i].withLock { [entries] in $0 = entries }
+                }
+            }
+            level = []
+            for (i, directory) in directories.enumerated() {
+                // No cursor has advanced if a worker failed. Retry the whole root via Foundation.
+                guard let entries = results[i].withLock({ $0 }) else { return nil }
+                tree[directory] = entries
+                for case let .directory(child) in entries { level.append(child) }
+            }
+        }
+
+        // Duplicates are first-wins, so replay the original depth-first order.
         var stack: [Entry] = [.directory(root.directory)]
         var files: [(String, UInt64)] = []
         while let entry = stack.popLast() {
             switch entry {
-            case let .file(path, size):
-                files.append((path, size))
+            case let .file(path, size): files.append((path, size))
             case let .directory(url):
-                let first = stack.count
-                guard list(url, root: root, start: start, buffer: buffer, into: &stack) else {
-                    // Discard partial results. The caller retries this whole root via Foundation.
-                    return nil
-                }
-                // Match the depth-first enumeration order used by the original scanner.
-                stack[first...].reverse()
+                guard let children = tree[url] else { return nil }
+                stack.append(contentsOf: children.reversed())
             }
         }
         return files

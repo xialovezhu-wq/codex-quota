@@ -362,6 +362,26 @@ func runScannerTests() throws {
     try expect(historical.scan(now: now).claude.requests == 1, "discover an append inside an old hidden project")
     try expect(historical.scan(now: now).claude.requests == 1, "only count a resumed request once")
 
+    // A fork may appear in a child before the parent's own record. Compare
+    // the winner to Foundation instead of assuming a filesystem sort order.
+    let forks = root.appendingPathComponent("forks")
+    var outputs: [String: Int64] = [:]
+    for i in 0..<12 {
+        let folder = i == 0 ? forks : forks.appendingPathComponent("child-\(i)")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("reply-\(i).jsonl")
+        try (claudeLine("same", today, output: i + 1) + "\n").write(to: file, atomically: true, encoding: .utf8)
+        outputs[file.lastPathComponent] = Int64(i + 1)
+    }
+    let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
+    let order = try fm.enumerator(at: forks, includingPropertiesForKeys: keys,
+                                  options: [.skipsPackageDescendants]).unwrap("enumerate forks")
+    let first = try order.compactMap { ($0 as? URL)?.lastPathComponent }.compactMap { outputs[$0] }
+        .first.unwrap("find first reply")
+    let forkUsage = TokenUsageScanner(roots: [.init(source: .claude, directory: forks)]).scan(now: now)
+    try expect(forkUsage.claude.requests == 1 && forkUsage.claude.outputTokens == first,
+               "parallel enumeration preserves the first reply across parent and child directories")
+
     // Next day: files last modified today are no longer today's usage.
     usage = scanner.scan(now: day.end.addingTimeInterval(60))
     try expect(usage.claude.requests == 0 && usage.codex.requests == 0 && usage.day != TokenFormatting.beijingDay(for: now), "new Beijing day starts from zero")
