@@ -369,15 +369,25 @@ public final class TokenUsageScanner {
             try file.seek(toOffset: cursor.offset)
             var pending = Data()
             while let chunk = try file.read(upToCount: readChunkSize), !chunk.isEmpty {
+                // The buffered prefix was already searched and contains no LF.
+                var searchStart = pending.count
                 pending.append(chunk)
-                var lineStart = pending.startIndex
-                while let newline = pending[lineStart...].firstIndex(of: 0x0A) {
-                    consume(line: pending[lineStart..<newline], source: source, cursor: &cursor)
-                    lineStart = pending.index(after: newline)
+                var lineStart = 0
+                pending.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                    guard let base = bytes.baseAddress else { return }
+                    while searchStart < bytes.count,
+                          let lf = memchr(base + searchStart, 0x0A, bytes.count - searchStart) {
+                        let newline = base.distance(to: lf)
+                        consume(line: pending[lineStart..<newline], source: source, cursor: &cursor)
+                        lineStart = newline + 1
+                        searchStart = lineStart
+                    }
                 }
-                cursor.offset += UInt64(lineStart - pending.startIndex)
-                // Keep the unfinished last line; it's read again once it ends with a newline.
-                pending = Data(pending[lineStart...])
+                // Advance only through complete lines. An unfinished tail is reread next scan.
+                if lineStart > 0 {
+                    cursor.offset += UInt64(lineStart)
+                    pending = Data(pending[lineStart...])
+                }
             }
         } catch {
             // Keep whatever was read; the next scan resumes from the cursor.

@@ -334,6 +334,26 @@ func runScannerTests() throws {
     usage = scanner.scan(now: now)
     try expect(usage.claude.requests == 3 && usage.codex.requests == 1, "rescans do not double count")
 
+    // Put one LF at the start of a chunk, then two adjacent LFs at the end.
+    let boundaryDir = root.appendingPathComponent("boundary")
+    try fm.createDirectory(at: boundaryDir, withIntermediateDirectories: true)
+    let boundaryFile = boundaryDir.appendingPathComponent("long.jsonl")
+    let chunkSize = 512
+    let first = claudeLine("long", today)
+    let padded = first + String(repeating: " ", count: 64 * chunkSize - first.utf8.count)
+    let middle = claudeLine("middle", today)
+    let blanks = String(repeating: "\n", count: chunkSize - 1 - middle.utf8.count)
+    let tail = claudeLine("tail", today) + String(repeating: " ", count: 8 * chunkSize)
+    try (padded + "\n" + middle + blanks + tail).write(to: boundaryFile, atomically: true, encoding: .utf8)
+    let boundary = TokenUsageScanner(roots: [.init(source: .claude, directory: boundaryDir)], readChunkSize: chunkSize)
+    try expect(boundary.scan(now: now).claude.requests == 2, "long line and following record counted, tail deferred")
+    try expect(boundary.scan(now: now).claude.requests == 2, "unchanged long tail stays deferred")
+    let finish = try FileHandle(forWritingTo: boundaryFile)
+    try finish.seekToEnd()
+    try finish.write(contentsOf: Data(("\n" + claudeLine("after", today) + "\n").utf8))
+    try finish.close()
+    try expect(boundary.scan(now: now).claude.requests == 4, "long tail completed and next record counted")
+
     // Next day: files last modified today are no longer today's usage.
     usage = scanner.scan(now: day.end.addingTimeInterval(60))
     try expect(usage.claude.requests == 0 && usage.codex.requests == 0 && usage.day != TokenFormatting.beijingDay(for: now), "new Beijing day starts from zero")
