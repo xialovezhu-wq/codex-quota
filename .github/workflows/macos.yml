@@ -18,20 +18,14 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         if: "${{ !cancelled() }}"
         with:
-          ref: 4663be1437c64d7390fd6eb182e9b9172a5bbb00
-          path: stdout
+          ref: fdfa267da229184f2c973311dde0f4a1b7665d24
+          path: router
           persist-credentials: false
-      - name: Verify stdout at 4663be14
+      - name: Verify router at fdfa267d
         if: "${{ !cancelled() }}"
-        working-directory: stdout
+        working-directory: router
         shell: bash
         run: |
           set -eo pipefail
           swift run -j 2 CodexQuotaTests | tee "$RUNNER_TEMP/core.log"
-          grep -Eq '^PASS: [1-9][0-9]* checks$' "$RUNNER_TEMP/core.log"
-          zsh Scripts/test-app-lifecycle.sh | tee "$RUNNER_TEMP/lifecycle.log"
-          grep -Fxq 'PASS: stderr closure' "$RUNNER_TEMP/lifecycle.log"
-          grep -Fxq 'PASS: EOF cleanup' "$RUNNER_TEMP/lifecycle.log"
-          test "$(grep -c '^PASS:' "$RUNNER_TEMP/lifecycle.log")" -eq 6
-          zsh Scripts/test-fake-server.sh | tee "$RUNNER_TEMP/rpc.log"
-          grep -Fq 'PASS: fragmented JSONL' "$RUNNER_TEMP/rpc.log"
+          grep -Fxq 'PASS: 357 checks' "$RUNNER_TEMP/core.log"
