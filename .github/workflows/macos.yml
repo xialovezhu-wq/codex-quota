@@ -11,7 +11,7 @@ concurrency:
 env:
   CODEX_QUOTA_DISABLE_FANS: "1"
 jobs:
-  core:
+  combined:
     runs-on: macos-26
     timeout-minutes: 15
     steps:
@@ -20,14 +20,6 @@ jobs:
           persist-credentials: false
       - run: swift --version
       - run: swift run CodexQuotaTests
-      - run: zsh Scripts/test-fan-helper.sh
-  lifecycle:
-    runs-on: macos-26
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
       - name: Lifecycle and external server
         shell: bash
         env:
@@ -37,3 +29,44 @@ jobs:
           zsh Scripts/test-app-lifecycle.sh | tee "$RUNNER_TEMP/lifecycle.log"
           grep -Fxq 'PASS: idle/paused' "$RUNNER_TEMP/lifecycle.log"
           grep -Fxq 'PASS: external fake' "$RUNNER_TEMP/lifecycle.log"
+      - run: zsh Scripts/test-fan-helper.sh
+  public-runtime:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 0efcdbd6493cc5f9fa5815f9c599342bd20dd221
+          path: rpc
+          persist-credentials: false
+      - name: Run rpc changes against the complete older suite
+        working-directory: rpc
+        shell: bash
+        run: |
+          swift run CodexQuotaTests
+          zsh Scripts/test-app-lifecycle.sh
+          zsh Scripts/test-fake-server.sh
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ec0d272fe53a8dc57ec7dc25587d118191c83c92
+          path: lines
+          persist-credentials: false
+      - name: Run lines changes against the complete older suite
+        working-directory: lines
+        shell: bash
+        run: |
+          swift run CodexQuotaTests
+          zsh Scripts/test-app-lifecycle.sh
+          zsh Scripts/test-fake-server.sh
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ca572633e14af38b9b50a59c7c412269d9faa1ae
+          path: directories
+          persist-credentials: false
+      - name: Run directories changes against the complete older suite
+        working-directory: directories
+        shell: bash
+        run: |
+          swift run CodexQuotaTests
+          zsh Scripts/test-app-lifecycle.sh
+          zsh Scripts/test-fake-server.sh
