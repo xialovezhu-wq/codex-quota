@@ -119,6 +119,14 @@ func runLocalBillingTests() throws {
     try expect(apiTokens(instant) == 204, "a same-size edit before an append invalidates the old prefix")
     try expect(apiTokens(instant.addingTimeInterval(-86_400)) == 102 && apiTokens(instant) == 204,
                "switching days in either direction rebuilds the eligible rows")
+
+    let target = home.appendingPathComponent("linked-receipts.jsonl")
+    try fm.moveItem(at: routerFile, to: target)
+    try fm.createSymbolicLink(at: routerFile, withDestinationURL: target)
+    try expect(apiTokens(instant) == 204, "a linked source still contributes all target receipts")
+    try write([receipt], to: target)
+    try write([conflict], to: supplement)
+    try expect(apiTokens(instant) == 205, "rereading the target removes the stale conflict with the supplemental ID")
 }
 
 @MainActor

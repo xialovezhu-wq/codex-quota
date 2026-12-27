@@ -137,7 +137,7 @@ public final class LocalBillingEvidence: @unchecked Sendable {
                 // A valid unterminated record counts now but may change on the next append.
                 if line.endIndex == data.endIndex { end = line.startIndex; break }
                 // One extra entry marks overflow. Discard the index, never a receipt.
-                if relevant, candidates.count <= candidateLimit { candidates.append((count, line.indices)) }
+                if relevant, inode != nil, candidates.count <= candidateLimit { candidates.append((count, line.indices)) }
                 count += 1
             }
             guard let inode, data.count <= byteLimit, count >= 64,
@@ -236,18 +236,22 @@ public final class LocalBillingEvidence: @unchecked Sendable {
 
     private func readRouter(interval: DateInterval) -> Bool {
         let urls = [home.appendingPathComponent("openai-api-router/usage-events.jsonl")] + [supplemental].compactMap { $0 }
-        let stamps: [RouterStamp?] = urls.map { url in
+        let inputs = urls.map { url -> (stamp: RouterStamp, regular: Bool)? in
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
-            return RouterStamp(inode: attrs[.systemFileNumber] as? NSNumber, size: attrs[.size] as? NSNumber,
-                                modified: attrs[.modificationDate] as? Date)
+            let stamp = RouterStamp(inode: attrs[.systemFileNumber] as? NSNumber, size: attrs[.size] as? NSNumber,
+                                    modified: attrs[.modificationDate] as? Date)
+            return (stamp, attrs[.type] as? FileAttributeType == .typeRegular)
         }
+        let stamps = inputs.map { $0?.stamp }
         if stamps == routerStamps { return stamps[0] != nil }
         var rows: [String: RouterMeter] = [:], conflicts = Set<String>()
         var pending = Set<String>(), completeRead = true
         var nextPrefixes: [Int: RouterPrefix] = [:]
-        for (index, url) in urls.enumerated() where stamps[index] != nil {
-            // Verify and parse the same private bytes. Keep the original mapped path for large files.
-            let inode = (stamps[index]?.size?.intValue ?? Int.max) <= RouterPrefix.byteLimit ? stamps[index]?.inode : nil
+        for (index, url) in urls.enumerated() {
+            guard let input = inputs[index] else { continue }
+            // A symlink's recorded length describes the link, while Data reads its target.
+            let fits = (input.stamp.size?.uint64Value ?? .max) <= UInt64(RouterPrefix.byteLimit)
+            let inode = input.regular && fits ? input.stamp.inode : nil
             guard let data = try? Data(contentsOf: url, options: inode == nil ? .mappedIfSafe : []) else {
                 completeRead = false; continue
             }
