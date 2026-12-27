@@ -30,6 +30,8 @@ for line in sys.stdin:
         quota_reads += 1
         if quota_reads == 1:
             print(json.dumps({'method': 'account/rateLimits/updated', 'params': {}}), flush=True)
+            # Keep the first read in flight past the notification's 500 ms debounce.
+            time.sleep(0.6)
         fragmented_send({'id': request['id'], 'result': {'rateLimits': {'limitId': 'codex', 'primary': {'usedPercent': 71-quota_reads, 'windowDurationMins': 10080, 'resetsAt': int(time.time()) + 3600}}}})
     if quota_reads >= 2 and usage_reads >= 1:
         break
