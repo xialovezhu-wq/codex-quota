@@ -76,8 +76,8 @@ public final class TokenUsageScanner {
     /// A live total is always reconciled once from file evidence, never added to an audit total.
     public struct HistoryIndex: Sendable {
         fileprivate var dated: [String: Root] = [:]
-        fileprivate var byThread: [String: Set<String>] = [:]
-        fileprivate var byResponse: [String: Set<String>] = [:]
+        fileprivate var byThread: [String: [String]] = [:]
+        fileprivate var byResponse: [String: [String]] = [:]
         fileprivate var rootsByPath: [String: Root]
         fileprivate var usage: DailyTokenUsage
     }
@@ -215,13 +215,26 @@ public final class TokenUsageScanner {
     public func historyIndex(for audit: DailyTokenUsage, now: Date) -> HistoryIndex {
         let interval = TokenFormatting.beijingDayInterval(containing: now)
         var index = HistoryIndex(rootsByPath: rootsByPath, usage: audit)
+        // Each file is visited once, so any previous insertion of this path
+        // is still last in its list, even when thread IDs interleave.
+        func add(_ path: String, to paths: inout [String]) {
+            if paths.last != path { paths.append(path) }
+        }
         for (path, cursor) in cursors {
+            var dated = false
+            var lastThread: String?
             for row in cursor.parser.observations {
-                if row.event.timestamp >= interval.start && row.event.timestamp < interval.end {
+                if !dated && row.event.timestamp >= interval.start && row.event.timestamp < interval.end {
                     index.dated[path] = rootsByPath[path]
+                    dated = true
                 }
-                if let thread = row.thread { index.byThread[thread, default: []].insert(path) }
-                if let response = row.response { index.byResponse[response, default: []].insert(path) }
+                if let thread = row.thread, thread != lastThread {
+                    add(path, to: &index.byThread[thread, default: []])
+                    lastThread = thread
+                }
+                if let response = row.response {
+                    add(path, to: &index.byResponse[response, default: []])
+                }
             }
         }
         return index
@@ -282,9 +295,9 @@ public final class TokenUsageScanner {
                 continue
             }
             guard let audit, let cursor = cursors[path] else { continue }
-            func includePeers(_ paths: Set<String>?) {
+            func includePeers(_ paths: [String]?) {
                 guard let paths else { return }
-                for peer in paths where candidates[peer] == nil {
+                for peer in paths where peer != path && candidates[peer] == nil {
                     guard let peerRoot = audit.rootsByPath[peer] else { continue }
                     candidates[peer] = peerRoot
                     pending.append(peer)

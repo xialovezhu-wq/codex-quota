@@ -183,6 +183,30 @@ func runLedgerTests() throws {
         try expect(scanner.scan(now: now).health.compressedUnsupported == 1, "compressed coverage gap is explicit")
     }
     do {
+        let home = root.appendingPathComponent("history-index")
+        let day = home.appendingPathComponent("sessions/2026/10/26")
+        let archive = home.appendingPathComponent("archived_sessions")
+        for dir in [day, archive] { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
+        let active = day.appendingPathComponent("active.jsonl")
+        let before = "2026-10-25T15:59:00Z"
+        let unowned = try line("token_usage_record", ["response_id": "late", "usage": vector(40)], time: before)
+        try write(active, [meta(), turn(), record("current")])
+        try write(archive.appendingPathComponent("one.jsonl"), [
+            record("x", thread: "b", time: before), record("y", thread: "c", time: before),
+            record("z", thread: "b", time: before), unowned, unowned])
+        try write(archive.appendingPathComponent("two.jsonl"), [unowned])
+        try write(archive.appendingPathComponent("peer.jsonl"), [record("old", thread: "c", time: before)])
+        let roots = TokenUsageScanner.defaultRoots(codexHome: home)
+        let full = TokenUsageScanner(roots: roots), live = TokenUsageScanner(roots: roots)
+        let index = full.historyIndex(for: full.scan(now: now), now: now)
+        try expect(live.scanLive(now: now, history: index).health.readFiles == 1, "unrelated archives stay off the live path")
+        try append(active, [record("late", n: 40)])
+        let joined = live.scanLive(now: now, history: index)
+        try expect(joined.health.readFiles == 4 && joined.health.conflicts == 1 &&
+                   joined.codex == full.scan(now: now).codex && joined.codex.totalTokens == 100,
+                   "a late response follows all old copies and their interleaved threads before counting")
+    }
+    do {
         let home = root.appendingPathComponent("live-poll")
         let sessions = home.appendingPathComponent("sessions")
         let today = sessions.appendingPathComponent("2026/10/26")
