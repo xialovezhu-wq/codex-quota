@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import CodexQuotaCore
+import CryptoKit
 
 @MainActor
 func runLedgerTests() throws {
@@ -266,6 +267,24 @@ func runLedgerTests() throws {
         try fm.setAttributes([.modificationDate: attributes[.modificationDate]!], ofItemAtPath: file.path)
         let after = secondScanner.scan(now: now)
         try expect(before.codex.totalTokens == 100 && after.codex.totalTokens == 200, "middle replacement with same size/mtime and unchanged edge anchors is caught by ctime and prefix hash")
+    }
+    do {
+        let (file, _) = try fixture("empty-prefix")
+        let cache = root.appendingPathComponent("empty-prefix-cache")
+        let roots = [TokenUsageScanner.Root(source: .codex, directory: file.deletingLastPathComponent())]
+        try Data(meta().utf8).write(to: file)
+        let partial = TokenUsageScanner(roots: roots, cacheDirectory: cache).scan(now: now)
+        try expect(partial.health.incompleteLines == 1, "cache an unfinished first line")
+        try append(file, ["", turn(), record("first")])
+        let resumed = TokenUsageScanner(roots: roots, cacheDirectory: cache).scan(now: now)
+        try expect(resumed.health.cachedFilesLoaded == 1 && resumed.codex.totalTokens == 100,
+                   "resume a zero-offset cache when the first line completes")
+        let url = try fm.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil).first.unwrap("missing cursor")
+        struct Prefix: Decodable { let offset: Int; let digest: Data }
+        let saved = try JSONDecoder().decode(Prefix.self, from: Data(contentsOf: url))
+        let bytes = try Data(contentsOf: file)
+        try expect(saved.offset == bytes.count && saved.digest == Data(SHA256.hash(data: bytes)),
+                   "the first completed line replaces the cached empty prefix digest")
     }
     for newFirst in [false, true] {
         let (file, scanner) = try fixture("reset-mirror-\(newFirst)")

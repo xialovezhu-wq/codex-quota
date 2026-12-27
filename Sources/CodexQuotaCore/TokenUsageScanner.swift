@@ -139,7 +139,7 @@ public final class TokenUsageScanner {
         }
         var cursor: Cursor {
             var c = Cursor()
-            c.offset = offset; c.signature = signature; c.savedDigest = digest
+            c.offset = offset; c.signature = signature; c.savedDigest = offset == 0 ? nil : digest
             c.head = head; c.tail = tail; c.parser = parser; c.claude = claude
             c.incomplete = incomplete; c.scope = scope; c.source = source
             return c
