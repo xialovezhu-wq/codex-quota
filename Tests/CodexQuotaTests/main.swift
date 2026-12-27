@@ -396,6 +396,39 @@ func runScannerTests() throws {
                "a sibling requiring fallback must not discard other batches")
     try expect(forkScanner.scan(now: now).claude == reconciled, "repeated discovery preserves totals")
 
+    // Long names make this single directory span multiple 128 KiB attribute batches.
+    // Keep the resumed log in that directory, including while its writer is open.
+    let wide = root.appendingPathComponent("wide")
+    try fm.createDirectory(at: wide, withIntermediateDirectories: true)
+    let prefix = String(repeating: "x", count: 210)
+    let fileCount = 512
+    for i in 0..<fileCount {
+        let file = wide.appendingPathComponent("\(prefix)-\(i).jsonl")
+        try (claudeLine("wide-\(i)", today, output: i + 1) + "\n")
+            .write(to: file, atomically: false, encoding: .utf8)
+    }
+    let dormant = wide.appendingPathComponent("old.jsonl")
+    try (claudeLine("past", yesterday) + "\n").write(to: dormant, atomically: false, encoding: .utf8)
+    try fm.setAttributes([.modificationDate: day.start.addingTimeInterval(-60)], ofItemAtPath: dormant.path)
+    let wideScanner = TokenUsageScanner(roots: [.init(source: .claude, directory: wide)])
+    let initial = wideScanner.scan(now: now).claude
+    let expectedOutput = Int64(fileCount * (fileCount + 1) / 2)
+    try expect(initial.requests == fileCount && initial.outputTokens == expectedOutput,
+               "one directory must yield all attribute batches")
+    let writer = try FileHandle(forWritingTo: dormant)
+    try writer.seekToEnd()
+    try writer.write(contentsOf: Data((claudeLine("open", today, output: 7) + "\n" +
+                                      claudeLine("tail", today, output: 13)).utf8))
+    let openLog = wideScanner.scan(now: now).claude
+    try expect(openLog.requests == fileCount + 1 && openLog.outputTokens == expectedOutput + 7,
+               "count a complete append in the wide directory before close and defer its tail")
+    try writer.write(contentsOf: Data([0x0A]))
+    try writer.close()
+    let complete = wideScanner.scan(now: now).claude
+    try expect(complete.requests == fileCount + 2 && complete.outputTokens == expectedOutput + 20,
+               "count the newly completed tail once")
+    try expect(wideScanner.scan(now: now).claude == complete, "a wide rescan must not double count")
+
     // Next day: files last modified today are no longer today's usage.
     usage = scanner.scan(now: day.end.addingTimeInterval(60))
     try expect(usage.claude.requests == 0 && usage.codex.requests == 0 && usage.day != TokenFormatting.beijingDay(for: now), "new Beijing day starts from zero")
