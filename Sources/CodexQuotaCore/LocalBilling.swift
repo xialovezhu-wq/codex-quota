@@ -68,7 +68,7 @@ struct RouterMeter: Equatable {
     let missingWriteSplit: Bool
 }
 
-struct BillingEvidenceSnapshot {
+struct BillingEvidenceSnapshot: Equatable {
     var turns: [String: BillingRoute] = [:]
     var router: [RouterMeter] = []
     var authReadable = false

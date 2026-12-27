@@ -131,6 +131,17 @@ func runAutoReviewBillingTests() throws {
                "a duplicate, Fast, and missing speed never change the zero subscription charge")
     try expect(bill.unresolved.unpricedTokens == 1_010 && bill.unresolved.freeAutoReviews == nil
                && initial.codex.unpricedTokens == 1_010, "unconfirmed payment source remains pending")
+    let live = TokenUsageScanner(roots: [.init(source: .codex, directory: root)],
+                                 billingEvidence: LocalBillingEvidence(home: home))
+    let index = reader.historyIndex(for: initial, now: now)
+    func poll() -> DailyTokenUsage { live.scanLive(now: now, history: index) }
+    let firstPoll = poll()
+    let beforeRepeat = Date()
+    var repeated = poll()
+    let sampledAt = repeated.scannedAt
+    repeated.scannedAt = firstPoll.scannedAt
+    try expect(repeated == firstPoll && sampledAt >= beforeRepeat && firstPoll.billing == bill,
+               "an unchanged poll refreshes sampling time without changing the ledger or diagnostics")
     var db: OpaquePointer?
     guard sqlite3_open(home.appendingPathComponent("logs_2.sqlite").path, &db) == SQLITE_OK else { throw TestFailure.failed("review db") }
     let rc = sqlite3_exec(db, """
@@ -141,6 +152,7 @@ func runAutoReviewBillingTests() throws {
     try expect(rc == SQLITE_OK, "review late evidence inserted")
     let resolved = reader.scan(now: now)
     let confirmed = try resolved.billing.unwrap("late auth applied")
+    try expect(poll().billing == confirmed, "a new authentication record alone reprices the live ledger")
     try expect(confirmed.subscription.freeAutoReviews?.totalTokens == 3_030
                && confirmed.subscription.modelBreakdown[model]?.freeAutoReviews?.requests == 3
                && confirmed.subscription.tier(.fast).freeAutoReviews?.requests == 1
@@ -165,9 +177,12 @@ func runAutoReviewBillingTests() throws {
     let receipt: [String: Any] = ["meteringVersion": 1, "at": stamp, "provider": "personal-openai",
         "model": model, "requestId": "router-receipt", "responseId": "conflict", "inputTokens": 1_000,
         "cachedInputTokens": 0, "outputTokens": 10, "totalTokens": 1_010]
+    let beforeReceipt = poll()
     try (JSONSerialization.data(withJSONObject: receipt) + Data([10])).write(to: router.appendingPathComponent("usage-events.jsonl"))
     let mixed = reader.scan(now: now)
     let splits = try mixed.billing.unwrap("mixed auto-review routes")
+    try expect(beforeReceipt.billing?.subscription.freeAutoReviews?.requests == 4 && poll().billing == splits,
+               "an appended response appears immediately and a later router receipt can revoke its exemption")
     try expect(splits.api.requests == 2 && splits.api.unpricedTokens == 2_020 && splits.api.freeAutoReviews == nil
                && splits.unresolved.requests == 1 && splits.unresolved.freeAutoReviews == nil,
                "API key, personal router and conflicting evidence never inherit the subscription exemption")

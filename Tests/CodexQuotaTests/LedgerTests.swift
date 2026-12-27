@@ -231,6 +231,38 @@ func runLedgerTests() throws {
                    "a new Beijing day rejects the previous day's inventory and completed audit")
     }
     do {
+        let (file, scanner) = try fixture("live-rollover")
+        try write(file, [meta(), turn(), record("one")])
+        let first = scanner.scanLive(now: now)
+        try write(file, [meta(), turn(), record("two", n: 200)])
+        _ = scanner.scan(now: now, rebuild: true)
+        let replaced = scanner.scanLive(now: now)
+        try expect(first.codex.totalTokens == 100 && replaced.codex.totalTokens == 200,
+                   "an intervening rebuild replaces the live evidence at the same path")
+        try expect(scanner.scanLive(now: now.addingTimeInterval(86_400)).codex.totalTokens == 0,
+                   "unchanged paths and signatures do not carry a live tally into another Beijing day")
+        try fm.removeItem(at: file)
+        try expect(scanner.scanLive(now: now).codex.totalTokens == 0, "a missing candidate retracts its live contribution")
+    }
+    do {
+        let (a, _) = try fixture("scope-a"), (b, _) = try fixture("scope-b")
+        for file in [a, b] {
+            try write(file, [meta(), turn(), record("same")])
+            try fm.setAttributes([.modificationDate: now], ofItemAtPath: file.path)
+        }
+        func inventory(_ secondScope: String) -> TokenUsageScanner.LiveFiles {
+            TokenUsageScanner(roots: [
+                .init(source: .codex, directory: a.deletingLastPathComponent(), identityScope: "home"),
+                .init(source: .codex, directory: b.deletingLastPathComponent(), identityScope: secondScope)
+            ]).recentFiles(now: now)
+        }
+        let live = TokenUsageScanner(roots: [])
+        let same = live.scanLive(now: now, recent: inventory("home"))
+        let split = live.scanLive(now: now, recent: inventory("other"))
+        try expect(same.codex.requests == 1 && split.codex.requests == 2,
+                   "identical files assigned to different identity scopes no longer share a response")
+    }
+    do {
         let (file, scanner) = try fixture("invalid")
         try write(file, [meta(), turn(), "{\"type\":\"token_usage_record\",", legacy(100, last: 100)])
         let result = scanner.scan(now: now)
