@@ -87,6 +87,46 @@ func runLocalBillingTests() throws {
     let event = try parser.event(fromLine: JSONSerialization.data(withJSONObject: dto)).unwrap("explicit write durations")
     try expect(event.cacheWrite == 40 && event.cacheWriteLong == 60 && !event.cacheWriteTTLUnknown && event.totalTokens == 1_010,
                "published Responses split counts 30m and 12h exactly once")
+
+    var past = receipt, anonymous = receipt
+    let yesterday = "2026-11-17T02:30:00Z"
+    past["at"] = yesterday
+    anonymous.removeValue(forKey: "requestId")
+    try write(Array(repeating: past, count: 64), to: routerFile)
+    try Data().write(to: supplement)
+    let stream = try FileHandle(forUpdating: routerFile)
+    defer { try? stream.close() }
+    try stream.seekToEnd()
+    try stream.write(contentsOf: Data("\n\r\nbad\n\n".utf8) + JSONSerialization.data(withJSONObject: anonymous)
+                     + Data([10]) + JSONSerialization.data(withJSONObject: receipt))
+    let audit = TokenUsageScanner(roots: [], billingEvidence: LocalBillingEvidence(home: home, supplemental: supplement))
+    func apiTokens(_ day: Date) -> Int64? { audit.scan(now: day).billing?.api.totalTokens }
+    try expect(apiTokens(instant) == 204, "a valid unterminated receipt contributes immediately")
+    try stream.write(contentsOf: Data("x\n".utf8))
+    try expect(apiTokens(instant) == 102, "appending invalid bytes withdraws the previous tail")
+    var conflict = receipt
+    conflict["requestId"] = "legacy-0-66"
+    conflict["outputTokens"] = 3; conflict["totalTokens"] = 103
+    try write([conflict], to: supplement)
+    try expect(apiTokens(instant) == 0, "only nonempty lines advance the fallback ID, including CR and bad JSON")
+    try Data().write(to: supplement)
+    try expect(apiTokens(instant) == 102, "withdrawing a supplemental conflict restores the original receipt")
+    let stamp = try Data(contentsOf: routerFile).range(of: Data(yesterday.utf8)).unwrap("prior receipt date")
+    try stream.seek(toOffset: UInt64(stamp.lowerBound))
+    try stream.write(contentsOf: Data(time.utf8))
+    try stream.seekToEnd()
+    try stream.write(contentsOf: Data([10]))
+    try expect(apiTokens(instant) == 204, "a same-size edit before an append invalidates the old prefix")
+    try expect(apiTokens(instant.addingTimeInterval(-86_400)) == 102 && apiTokens(instant) == 204,
+               "switching days in either direction rebuilds the eligible rows")
+
+    let target = home.appendingPathComponent("linked-receipts.jsonl")
+    try fm.moveItem(at: routerFile, to: target)
+    try fm.createSymbolicLink(at: routerFile, withDestinationURL: target)
+    try expect(apiTokens(instant) == 204, "a linked source still contributes all target receipts")
+    try write([receipt], to: target)
+    try write([conflict], to: supplement)
+    try expect(apiTokens(instant) == 205, "rereading the target removes the stale conflict with the supplemental ID")
 }
 
 @MainActor

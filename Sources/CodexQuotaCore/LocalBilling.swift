@@ -96,12 +96,55 @@ public final class LocalBillingEvidence: @unchecked Sendable {
     private var lastLogID: Int64 = 0
     private var databaseID: NSNumber?
     private var routerStamps: [RouterStamp?] = []
+    private var routerPrefixes: [Int: RouterPrefix] = [:]
     private var routerRows: [RouterMeter] = []
     private var pendingRuns = 0
     private struct RouterStamp: Equatable {
         let inode: NSNumber?
         let size: NSNumber?
         let modified: Date?
+    }
+
+    /// Sparse locations in a closed prefix, never receipt contents or merged billing results.
+    private struct RouterPrefix {
+        static let byteLimit = 8 << 20
+        static let candidateLimit = 1_024
+        let inode: NSNumber
+        let end: Int
+        let digest: SHA256.Digest
+        let count: Int
+        let candidates: [(ordinal: Int, range: Range<Int>)]
+
+        /// Visit in file order. A true result keeps this day's candidate even if it conflicts in this merge.
+        static func read(_ data: Data, inode: NSNumber?, previous: Self?,
+                         visit: (Int, Data) -> Bool) -> Self? {
+            var hash = SHA256()
+            var start = data.startIndex, end = data.endIndex, count = 0
+            var candidates: [(ordinal: Int, range: Range<Int>)] = []
+            if let previous, previous.inode == inode, previous.end <= end {
+                hash.update(data: data[..<previous.end])
+                if hash.finalize() == previous.digest {
+                    start = previous.end
+                    count = previous.count
+                    candidates = previous.candidates
+                    for entry in candidates { _ = visit(entry.ordinal, data[entry.range]) }
+                } else {
+                    hash = SHA256()
+                }
+            }
+            for line in data[start...].split(separator: 10) {
+                let relevant = visit(count, line)
+                // A valid unterminated record counts now but may change on the next append.
+                if line.endIndex == data.endIndex { end = line.startIndex; break }
+                // One extra entry marks overflow. Discard the index, never a receipt.
+                if relevant, inode != nil, candidates.count <= candidateLimit { candidates.append((count, line.indices)) }
+                count += 1
+            }
+            guard let inode, data.count <= byteLimit, count >= 64,
+                  candidates.count <= candidateLimit, candidates.count * 2 < count else { return nil }
+            hash.update(data: data[start..<end])
+            return Self(inode: inode, end: end, digest: hash.finalize(), count: count, candidates: candidates)
+        }
     }
 
     public static func supplementalFile(for home: URL) -> URL {
@@ -124,6 +167,7 @@ public final class LocalBillingEvidence: @unchecked Sendable {
         let file = cache?.appendingPathComponent(date + ".json")
         if day != date {
             day = date
+            routerPrefixes.removeAll()
             lastLogID = 0; routerStamps = []; routerRows = []; pendingRuns = 0; unsavedTurns = false
             turns = file.flatMap { try? Data(contentsOf: $0) }.flatMap { try? JSONDecoder().decode([String: BillingRoute].self, from: $0) } ?? [:]
         }
@@ -192,31 +236,40 @@ public final class LocalBillingEvidence: @unchecked Sendable {
 
     private func readRouter(interval: DateInterval) -> Bool {
         let urls = [home.appendingPathComponent("openai-api-router/usage-events.jsonl")] + [supplemental].compactMap { $0 }
-        let stamps: [RouterStamp?] = urls.map { url in
+        let inputs = urls.map { url -> (stamp: RouterStamp, regular: Bool)? in
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
-            return RouterStamp(inode: attrs[.systemFileNumber] as? NSNumber, size: attrs[.size] as? NSNumber,
-                                modified: attrs[.modificationDate] as? Date)
+            let stamp = RouterStamp(inode: attrs[.systemFileNumber] as? NSNumber, size: attrs[.size] as? NSNumber,
+                                    modified: attrs[.modificationDate] as? Date)
+            return (stamp, attrs[.type] as? FileAttributeType == .typeRegular)
         }
+        let stamps = inputs.map { $0?.stamp }
         if stamps == routerStamps { return stamps[0] != nil }
         var rows: [String: RouterMeter] = [:], conflicts = Set<String>()
         var pending = Set<String>(), completeRead = true
-        for (index, url) in urls.enumerated() where stamps[index] != nil {
-            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { completeRead = false; continue }
-            for (ordinal, line) in data.split(separator: 10).enumerated() {
+        var nextPrefixes: [Int: RouterPrefix] = [:]
+        for (index, url) in urls.enumerated() {
+            guard let input = inputs[index] else { continue }
+            // A symlink's recorded length describes the link, while Data reads its target.
+            let fits = (input.stamp.size?.uint64Value ?? .max) <= UInt64(RouterPrefix.byteLimit)
+            let inode = input.regular && fits ? input.stamp.inode : nil
+            guard let data = try? Data(contentsOf: url, options: inode == nil ? .mappedIfSafe : []) else {
+                completeRead = false; continue
+            }
+            nextPrefixes[index] = RouterPrefix.read(data, inode: inode, previous: routerPrefixes[index]) { ordinal, line in
                 guard let record = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
                       record["provider"] as? String == "personal-openai", record["meteringVersion"] as? Int == 1,
                       let stamp = record["at"] as? String, let time = UsageTimestamp.parse(stamp),
                       time >= interval.start && time < interval.end,
-                      let model = record["model"] as? String, !model.isEmpty else { continue }
+                      let model = record["model"] as? String, !model.isEmpty else { return false }
                 let id = record["requestId"] as? String ?? "legacy-\(index)-\(ordinal)"
                 if index > 0, record["kind"] as? String == "completed_run_without_token_usage" {
-                    pending.insert(id); continue
+                    pending.insert(id); return true
                 }
                 var raw: [String: Any] = [:]
                 for (outer, inner) in [("inputTokens","input_tokens"), ("cachedInputTokens","cached_input_tokens"),
                     ("cacheWriteTokens","cache_write_input_tokens"), ("cacheWrite12hTokens","cache_write_12h_input_tokens"),
                     ("outputTokens","output_tokens"), ("totalTokens","total_tokens")] { raw[inner] = record[outer] }
-                guard let usage = UsageVector(raw), usage.total > 0 else { continue }
+                guard let usage = UsageVector(raw), usage.total > 0 else { return true }
                 var e = UsageEvent(source: .codex, key: "router|" + id, timestamp: time, model: ModelPriceBook.openAIModelID(for: model))
                 e.uncachedInput = usage.input - usage.cached - usage.writes - usage.longWrites
                 e.promptTokens = usage.input; e.cacheRead = usage.cached; e.output = usage.output
@@ -228,6 +281,7 @@ public final class LocalBillingEvidence: @unchecked Sendable {
                                       missingWriteSplit: raw["cache_write_input_tokens"] == nil && e.uncachedInput > 0)
                 if let previous = rows[id], previous != row { conflicts.insert(id) }
                 else { rows[id] = row }
+                return true
             }
         }
         var responses = Set<String>()
@@ -236,6 +290,7 @@ public final class LocalBillingEvidence: @unchecked Sendable {
             return responses.insert(response).inserted
         }
         pendingRuns = pending.count
+        routerPrefixes = completeRead ? nextPrefixes : [:]
         if completeRead { routerStamps = stamps }
         return completeRead && stamps[0] != nil
     }
