@@ -11,39 +11,26 @@ concurrency:
 env:
   CODEX_QUOTA_DISABLE_FANS: "1"
 jobs:
-  compatibility:
+  tests:
     runs-on: macos-26-intel
-    timeout-minutes: 42
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: "${{ !cancelled() }}"
         with:
-          ref: 5acf98ec37e28a6ef669676ba95ff5ab34dd5fd7
-          path: scan-lines
+          ref: e1c3fffafbd91162ee5dc23223b78c61d3acb989
           persist-credentials: false
-      - name: Verify scan-lines at 5acf98ec
-        if: "${{ !cancelled() }}"
-        working-directory: scan-lines
+      - name: Verify independent groups concurrently
         shell: bash
         run: |
-          swift run CodexQuotaTests
-          zsh Scripts/test-app-lifecycle.sh
-          zsh Scripts/test-fake-server.sh
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: "${{ !cancelled() }}"
-        with:
-          ref: 9e3d772db76941a29f92a5f03813bba2bb1b7d5c
-          fetch-depth: 0
-          path: public-combo
-          persist-credentials: false
-      - name: Verify public-combo at 9e3d772d
-        if: "${{ !cancelled() }}"
-        working-directory: public-combo
-        shell: bash
-        run: |
-          git -c user.name='Local CI' -c user.email='ci@example.invalid' merge --no-edit --no-ff 5acf98ec37e28a6ef669676ba95ff5ab34dd5fd7
-          git -c user.name='Local CI' -c user.email='ci@example.invalid' merge --no-edit --no-ff da104b201017ecb6fa40b37cadf816d4f0ea6dc0
-          test "$(git rev-parse 'HEAD^{tree}')" = fbb48f75001d3eae8ccf05754a2a4aaf41eb060e
-          swift run CodexQuotaTests
-          zsh Scripts/test-app-lifecycle.sh
-          zsh Scripts/test-fake-server.sh
+          status=0
+          swift run -j 2 --disable-index-store CodexQuotaTests > "$RUNNER_TEMP/core.log" 2>&1 &
+          core_pid=$!
+          zsh Scripts/test-fan-helper.sh | tee "$RUNNER_TEMP/fan.log" || status=$?
+          zsh Scripts/test-app-lifecycle.sh --with-external-fake | tee "$RUNNER_TEMP/lifecycle.log" || status=$?
+          wait "$core_pid" || status=$?
+          cat "$RUNNER_TEMP/core.log"
+          grep -Eq '^PASS: [1-9][0-9]* checks$' "$RUNNER_TEMP/core.log"
+          grep -Eq '^PASS: SMC transition case [1-9][0-9]*$' "$RUNNER_TEMP/fan.log"
+          grep -Fxq 'PASS: idle/paused' "$RUNNER_TEMP/lifecycle.log"
+          grep -Fxq 'PASS: external fake' "$RUNNER_TEMP/lifecycle.log"
+          exit "$status"
