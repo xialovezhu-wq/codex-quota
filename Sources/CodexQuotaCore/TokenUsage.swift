@@ -330,6 +330,8 @@ public final class TokenUsageScanner {
     }
 
     private func modifiedFiles(in root: Root) -> [(String, UInt64)] {
+        if let files = UsageDirectory.files(in: root, since: dayInterval.start) { return files }
+
         let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
         guard let enumerator = FileManager.default.enumerator(
             at: root.directory,

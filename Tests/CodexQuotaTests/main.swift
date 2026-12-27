@@ -334,6 +334,34 @@ func runScannerTests() throws {
     usage = scanner.scan(now: now)
     try expect(usage.claude.requests == 3 && usage.codex.requests == 1, "rescans do not double count")
 
+    // A historical directory can gain new activity without changing its contents list.
+    let history = root.appendingPathComponent("history")
+    let included = history.appendingPathComponent("账户 #1/.claude/projects")
+    let package = included.appendingPathComponent("archive.app")
+    try fm.createDirectory(at: package, withIntermediateDirectories: true)
+    let resumed = included.appendingPathComponent("恢复 #1.jsonl")
+    try (claudeLine("old", yesterday) + "\n").write(to: resumed, atomically: true, encoding: .utf8)
+    try fm.setAttributes([.modificationDate: day.start.addingTimeInterval(-60)], ofItemAtPath: resumed.path)
+    for (i, url) in [
+        history.appendingPathComponent("outside.jsonl"),
+        included.appendingPathComponent("outside.JSONL"),
+        package.appendingPathComponent("inside.jsonl")
+    ].enumerated() {
+        try (claudeLine("excluded-\(i)", today) + "\n").write(to: url, atomically: true, encoding: .utf8)
+    }
+    try fm.createSymbolicLink(at: included.appendingPathComponent("link.jsonl"),
+                              withDestinationURL: history.appendingPathComponent("outside.jsonl"))
+    let historical = TokenUsageScanner(roots: [
+        .init(source: .claude, directory: history, requiredPathComponent: "/.claude/projects/")
+    ])
+    try expect(historical.scan(now: now).claude.requests == 0, "filter old files, packages, links and unrelated paths")
+    let resume = try FileHandle(forWritingTo: resumed)
+    try resume.seekToEnd()
+    try resume.write(contentsOf: Data((claudeLine("resumed", today) + "\n").utf8))
+    try resume.close()
+    try expect(historical.scan(now: now).claude.requests == 1, "discover an append inside an old hidden project")
+    try expect(historical.scan(now: now).claude.requests == 1, "only count a resumed request once")
+
     // Next day: files last modified today are no longer today's usage.
     usage = scanner.scan(now: day.end.addingTimeInterval(60))
     try expect(usage.claude.requests == 0 && usage.codex.requests == 0 && usage.day != TokenFormatting.beijingDay(for: now), "new Beijing day starts from zero")
