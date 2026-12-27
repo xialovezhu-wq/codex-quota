@@ -11,7 +11,7 @@ concurrency:
 env:
   CODEX_QUOTA_DISABLE_FANS: "1"
 jobs:
-  combined:
+  same-machine:
     runs-on: macos-26
     timeout-minutes: 15
     steps:
@@ -19,19 +19,24 @@ jobs:
         with:
           persist-credentials: false
       - run: swift --version
-      - run: swift run CodexQuotaTests
-      - name: Lifecycle and external server
+      - name: Verify independent groups concurrently
         shell: bash
         env:
           CODEX_QUOTA_EXTERNAL_FAKE: ${{ github.workspace }}/Tests/FakeAppServer/fake_app_server.py
           CODEX_QUOTA_FAKE_AUDIT: ${{ runner.temp }}/methods.txt
         run: |
-          zsh Scripts/test-app-lifecycle.sh | tee "$RUNNER_TEMP/lifecycle.log"
+          status=0
+          swift run -j 2 --disable-index-store CodexQuotaTests > "$RUNNER_TEMP/core.log" 2>&1 &
+          core_pid=$!
+          zsh Scripts/test-app-lifecycle.sh | tee "$RUNNER_TEMP/lifecycle.log" || status=$?
+          wait "$core_pid" || status=$?
+          cat "$RUNNER_TEMP/core.log"
+          zsh Scripts/test-fan-helper.sh || status=$?
           grep -Fxq 'PASS: idle/paused' "$RUNNER_TEMP/lifecycle.log"
           grep -Fxq 'PASS: external fake' "$RUNNER_TEMP/lifecycle.log"
-      - run: zsh Scripts/test-fan-helper.sh
+          exit "$status"
   public-runtime:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -60,7 +65,7 @@ jobs:
           zsh Scripts/test-fake-server.sh
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ca572633e14af38b9b50a59c7c412269d9faa1ae
+          ref: 313abd7c2635d5ea092875886e2a2a83bcec92c0
           path: directories
           persist-credentials: false
       - name: Run directories changes against the complete older suite
