@@ -22,7 +22,6 @@ final class CodexAppServerProvider: QuotaProvider {
     private var process: Process?
     private var inputHandle: FileHandle?
     private var outputPipe: Pipe?
-    private var errorPipe: Pipe?
     private var lineBuffer = JSONLineBuffer()
     private var nextRequestID = 2
     private var pendingRateRequests: Set<Int> = []
@@ -101,13 +100,14 @@ final class CodexAppServerProvider: QuotaProvider {
 
         let process = Process()
         let outputPipe = Pipe()
-        let errorPipe = Pipe()
         let inputPipe = Pipe()
         process.executableURL = executableURL
         process.arguments = ["app-server", "--listen", "stdio://"]
         process.standardInput = inputPipe
         process.standardOutput = outputPipe
-        process.standardError = errorPipe
+        // Diagnostics are discarded. A stderr pipe can keep reporting EOF
+        // while the server is still responding on stdout.
+        process.standardError = FileHandle.nullDevice
 
         let outputReadLock = self.outputReadLock
         outputPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -118,9 +118,6 @@ final class CodexAppServerProvider: QuotaProvider {
                 self?.consumeStdout(data, generation: activeGeneration)
             }
         }
-        errorPipe.fileHandleForReading.readabilityHandler = { handle in
-            _ = handle.availableData
-        }
         process.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async { [weak self] in
                 self?.processDidTerminate(generation: activeGeneration)
@@ -129,7 +126,6 @@ final class CodexAppServerProvider: QuotaProvider {
 
         self.process = process
         self.outputPipe = outputPipe
-        self.errorPipe = errorPipe
         inputHandle = inputPipe.fileHandleForWriting
 
         do {
@@ -329,7 +325,6 @@ final class CodexAppServerProvider: QuotaProvider {
         pendingRateRequests.removeAll()
         isInitialized = false
         outputPipe?.fileHandleForReading.readabilityHandler = nil
-        errorPipe?.fileHandleForReading.readabilityHandler = nil
         try? inputHandle?.close()
         if process?.isRunning == true {
             process?.terminate()
@@ -337,7 +332,6 @@ final class CodexAppServerProvider: QuotaProvider {
         process = nil
         inputHandle = nil
         outputPipe = nil
-        errorPipe = nil
     }
 
     private func write(_ data: Data) throws {
