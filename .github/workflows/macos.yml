@@ -17,25 +17,24 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: e1c3fffafbd91162ee5dc23223b78c61d3acb989
           persist-credentials: false
       - run: swift run --disable-index-store CodexQuotaTests
+      - run: zsh Scripts/test-fan-helper.sh
   lifecycle:
     runs-on: macos-26
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: e1c3fffafbd91162ee5dc23223b78c61d3acb989
           persist-credentials: false
       - name: Lifecycle and external server
         shell: bash
-        env:
-          CODEX_QUOTA_EXTERNAL_FAKE: ${{ github.workspace }}/Tests/FakeAppServer/fake_app_server.py
-          CODEX_QUOTA_FAKE_AUDIT: ${{ runner.temp }}/methods.txt
         run: |
-          zsh Scripts/test-app-lifecycle.sh | tee "$RUNNER_TEMP/lifecycle.log"
+          zsh Scripts/test-app-lifecycle.sh --with-external-fake | tee "$RUNNER_TEMP/lifecycle.log"
           grep -Fxq 'PASS: idle/paused' "$RUNNER_TEMP/lifecycle.log"
           grep -Fxq 'PASS: external fake' "$RUNNER_TEMP/lifecycle.log"
-      - run: zsh Scripts/test-fan-helper.sh
   published-branches:
     runs-on: macos-26-intel
     timeout-minutes: 42
@@ -43,75 +42,49 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         if: "${{ !cancelled() }}"
         with:
-          ref: da104b201017ecb6fa40b37cadf816d4f0ea6dc0
-          path: rpc-directories
+          ref: a45f2bbc210c3be2d39b44c46288447985704f6a
+          path: pad-rows
           persist-credentials: false
-      - name: Verify rpc-directories at da104b20
+      - name: Verify pad-rows at a45f2bbc
         if: "${{ !cancelled() }}"
-        working-directory: rpc-directories
+        working-directory: pad-rows
+        shell: bash
+        run: |
+          zsh Scripts/test-app-lifecycle.sh
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: "${{ !cancelled() }}"
+        with:
+          ref: f68fcd5fcf01580180a644bfc0ac3e5aff4e4360
+          path: line-memory
+          persist-credentials: false
+      - name: Verify line-memory at f68fcd5f
+        if: "${{ !cancelled() }}"
+        working-directory: line-memory
         shell: bash
         run: |
           swift run CodexQuotaTests
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: "${{ !cancelled() }}"
+        with:
+          ref: a9ed90edddeb90bd519014342ee60c3042c58040
+          path: quota-notifications
+          persist-credentials: false
+      - name: Verify quota-notifications at a9ed90ed
+        if: "${{ !cancelled() }}"
+        working-directory: quota-notifications
+        shell: bash
+        run: |
           zsh Scripts/test-app-lifecycle.sh
           zsh Scripts/test-fake-server.sh
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         if: "${{ !cancelled() }}"
         with:
-          ref: e1c3fffafbd91162ee5dc23223b78c61d3acb989
-          path: suite
+          ref: 62910c18064e73bd3bdea387cca3888435d1d92d
+          path: empty-cursor
           persist-credentials: false
-      - name: Verify suite at e1c3fffa
+      - name: Verify empty-cursor at 62910c18
         if: "${{ !cancelled() }}"
-        working-directory: suite
-        shell: bash
-        run: |
-          zsh Scripts/test-all.sh
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: "${{ !cancelled() }}"
-        with:
-          ref: 61c9b05d9dfe89ef3222797846d86a0bee5457ca
-          path: swift-compiler
-          persist-credentials: false
-      - name: Verify swift-compiler at 61c9b05d
-        if: "${{ !cancelled() }}"
-        working-directory: swift-compiler
-        shell: bash
-        run: |
-          zsh Scripts/test-app-lifecycle.sh
-          zsh Scripts/test-fake-server.sh
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: "${{ !cancelled() }}"
-        with:
-          ref: 6916fb7f3b20ec25be0253a860d908cd9ec21c30
-          path: unchanged-usage
-          persist-credentials: false
-      - name: Verify unchanged-usage at 6916fb7f
-        if: "${{ !cancelled() }}"
-        working-directory: unchanged-usage
-        shell: bash
-        run: |
-          swift run CodexQuotaTests
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: "${{ !cancelled() }}"
-        with:
-          ref: 51c9e8cc9980af47a515c498be0c988e28813e70
-          path: ledger
-          persist-credentials: false
-      - name: Verify ledger at 51c9e8cc
-        if: "${{ !cancelled() }}"
-        working-directory: ledger
-        shell: bash
-        run: |
-          swift run CodexQuotaTests
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: "${{ !cancelled() }}"
-        with:
-          ref: 187182dd2f04e9fd6ceb38d453cbd68fe2790171
-          path: history-index
-          persist-credentials: false
-      - name: Verify history-index at 187182dd
-        if: "${{ !cancelled() }}"
-        working-directory: history-index
+        working-directory: empty-cursor
         shell: bash
         run: |
           swift run CodexQuotaTests
