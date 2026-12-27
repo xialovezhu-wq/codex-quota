@@ -417,24 +417,18 @@ struct CodexRequestLedger {
         }
         // Cumulative-only fragments may overlap across pages. Without a proven starting counter,
         // don't sum overlapping intervals as independent requests. Preserve the ambiguity explicitly.
-        var cumulative: [String: [(key: String, file: String, start: Int64, end: Int64)]] = [:]
+        var cumulative: [String: [CumulativeSpan]] = [:]
         for (key, entry) in canonical where entry.observation.event.aggregatePricingUnknown && !removed.contains(key) {
             let o = entry.observation
             guard let thread = o.thread, let counter = o.counter, counter.hasPrefix("v:") else { continue }
             let parts = counter.dropFirst(2).split(separator: ",").compactMap { Int64($0) }
             guard parts.count == 5, !parts[0].addingReportingOverflow(parts[4]).overflow else { continue }
             let end = parts[0] + parts[4], start = end - o.event.totalTokens
+            guard start < end else { continue }
             cumulative[[entry.scope, thread, o.session ?? "", String(o.epoch)].joined(separator: "|"), default: []]
                 .append((key, entry.file, start, end))
         }
-        for group in cumulative.values where Set(group.map(\.file)).count > 1 {
-            for (index, a) in group.enumerated() {
-                for b in group.dropFirst(index + 1) where a.file != b.file && max(a.start, b.start) < min(a.end, b.end) {
-                    if removed.insert(a.key).inserted { ambiguous += 1 }
-                    if removed.insert(b.key).inserted { ambiguous += 1 }
-                }
-            }
-        }
+        for group in cumulative.values { excludePageOverlaps(group, removed: &removed) }
         // Last-only repeated rows have no cumulative or response identity. Surface ambiguity instead of guessing.
         var uncertain: [String: [String]] = [:]
         for (key, entry) in canonical where entry.observation.ambiguousIdentity {
@@ -446,6 +440,35 @@ struct CodexRequestLedger {
         for group in uncertain.values where group.count > 1 { removed.formUnion(group); ambiguous += group.count }
         return canonical.keys.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) })
             .filter { !removed.contains($0) }.map { canonical[$0]!.observation }
+    }
+
+    private typealias CumulativeSpan = (key: String, file: String, start: Int64, end: Int64)
+
+    private mutating func excludePageOverlaps(_ group: [CumulativeSpan], removed: inout Set<String>) {
+        guard let first = group.first, group.contains(where: { $0.file != first.file }) else { return }
+        let spans = group.sorted { $0.start < $1.start }
+        // In start order a nonempty span overlaps another page iff an earlier end
+        // reaches past its start or the next different page starts before its end.
+        var furthestFile: String?
+        var furthestEnd = Int64.min, otherEnd = Int64.min
+        var nextPage = 0
+        for (index, span) in spans.enumerated() {
+            if index == nextPage {
+                repeat { nextPage += 1 } while nextPage < spans.count && spans[nextPage].file == span.file
+            }
+            let priorEnd = span.file == furthestFile ? otherEnd : furthestEnd
+            if priorEnd > span.start || (nextPage < spans.count && spans[nextPage].start < span.end) {
+                if removed.insert(span.key).inserted { ambiguous += 1 }
+            }
+            // Keep the two largest ends from distinct files, including excluded spans.
+            if span.end > furthestEnd {
+                if span.file != furthestFile { otherEnd = furthestEnd }
+                furthestFile = span.file
+                furthestEnd = span.end
+            } else if span.file != furthestFile {
+                otherEnd = max(otherEnd, span.end)
+            }
+        }
     }
 
     private func tokenKey(_ e: UsageEvent) -> String {

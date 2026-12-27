@@ -306,6 +306,23 @@ func runLedgerTests() throws {
         try expect(value.codex.totalTokens == 100 && value.health.parser.ownershipUnverified > 0, "partial copy can join the unique proven response owner without requiring optional IDs")
     }
     do {
+        let (file, scanner) = try fixture("nested-cumulative-pages")
+        let directory = file.deletingLastPathComponent()
+        try write(file, [meta(), turn(), legacy(10, last: nil), legacy(20, last: nil),
+                         legacy(30, last: nil), legacy(40, last: nil)])
+        try write(directory.appendingPathComponent("b.jsonl"), [meta(), turn("b"), legacy(10, last: 0), legacy(25, last: nil)])
+        try write(directory.appendingPathComponent("c.jsonl"), [meta(), turn("c"), legacy(15, last: 0), legacy(17, last: nil)])
+        // [10,25) crosses two adjacent spans and contains [15,17). Only [0,10) and [30,40) survive.
+        let value = scanner.scan(now: now)
+        try expect(value.codex.totalTokens == 20 && value.codex.requests == 2 && value.health.ambiguousEvents == 4,
+                   "each overlapping span is ambiguous once, while touching boundaries stay independent")
+        try append(file, [legacy(0, last: nil), legacy(20, last: nil)])
+        try write(directory.appendingPathComponent("d.jsonl"), [meta(), turn("d"), legacy(Int.max - 6, last: 0), legacy(Int.max, last: nil)])
+        let updated = scanner.scan(now: now)
+        try expect(updated.codex.totalTokens == 46 && updated.health.ambiguousEvents == 4 && updated.health.parser.resets == 1,
+                   "counter resets isolate pages and comparisons preserve the largest valid endpoint")
+    }
+    do {
         let (file, scanner) = try fixture("cumulative-pages")
         try write(file, [meta(), turn(), legacy(100, last: nil)])
         try write(file.deletingLastPathComponent().appendingPathComponent("page-2.jsonl"), [meta(), turn(), legacy(200, last: nil)])
