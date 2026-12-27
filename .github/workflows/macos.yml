@@ -1,0 +1,35 @@
+name: macOS tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CODEX_QUOTA_DISABLE_FANS: "1"
+jobs:
+  tests:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify independent groups concurrently
+        shell: bash
+        run: |
+          status=0
+          swift run -j 2 --disable-index-store CodexQuotaTests > "$RUNNER_TEMP/core.log" 2>&1 &
+          core_pid=$!
+          zsh Scripts/test-fan-helper.sh | tee "$RUNNER_TEMP/fan.log" || status=$?
+          zsh Scripts/test-app-lifecycle.sh --with-external-fake | tee "$RUNNER_TEMP/lifecycle.log" || status=$?
+          wait "$core_pid" || status=$?
+          cat "$RUNNER_TEMP/core.log"
+          grep -Eq '^PASS: [1-9][0-9]* checks$' "$RUNNER_TEMP/core.log"
+          grep -Eq '^PASS: SMC transition case [1-9][0-9]*$' "$RUNNER_TEMP/fan.log"
+          grep -Fxq 'PASS: idle/paused' "$RUNNER_TEMP/lifecycle.log"
+          grep -Fxq 'PASS: external fake' "$RUNNER_TEMP/lifecycle.log"
+          exit "$status"
