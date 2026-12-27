@@ -267,6 +267,11 @@ func runTokenUsageTests() throws {
     try expect(TokenFormatting.percent(1) == "100.0%", "exact 100%")
 
     // Formatting.
+    try expect(TokenFormatting.compactTokens(.min) == "0", "negative counts clamp to zero")
+    try expect(TokenFormatting.compactTokens(999) == "999", "no separator below one thousand")
+    try expect(TokenFormatting.compactTokens(1_000) == "1,000", "keep zeroes in the last group")
+    try expect(TokenFormatting.compactTokens(9_999) == "9,999", "last grouped count before wan")
+    try expect(TokenFormatting.compactTokens(10_000) == "1万", "one wan uses the magnitude label")
     try expect(TokenFormatting.compactTokens(8_532) == "8,532", "small token counts grouped")
     try expect(TokenFormatting.compactTokens(1_234_567) == "123.5万", "wan with one decimal")
     try expect(TokenFormatting.compactTokens(120_000) == "12万", "trailing .0 trimmed")

@@ -226,10 +226,15 @@ public enum TokenFormatting {
 
     /// Chinese-style magnitudes: 8,532 · 123.4万 · 1711万 · 1.70亿.
     public static func compactTokens(_ count: Int64) -> String {
-        let value = Double(max(0, count))
-        if value < 10_000 {
-            return grouped(value, fractionDigits: 0)
+        if count < 10_000 {
+            // Below one wan there can be at most one thousands separator.
+            var digits = String(max(0, count))
+            if count >= 1_000 {
+                digits.insert(",", at: digits.index(after: digits.startIndex))
+            }
+            return digits
         }
+        let value = Double(count)
         if value < 100_000_000 {
             let wan = value / 10_000
             return wan < 1_000 ? "\(trimmed(wan, fractionDigits: 1))万" : "\(Int(wan.rounded()))万"
