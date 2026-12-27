@@ -217,7 +217,8 @@ func runTokenUsageTests() throws {
     let unsplit = Data(#"{"type":"assistant","timestamp":"2026-09-24T02:00:00Z","uuid":"u1","message":{"model":"claude-haiku-4-5","usage":{"input_tokens":10,"cache_creation_input_tokens":100,"output_tokens":5}}}"#.utf8)
     let haiku = try ClaudeTranscriptParser.event(fromLine: unsplit).unwrap("claude line without ids")
     try expect(haiku.cacheWrite == 100 && haiku.key == "u1", "unsplit cache writes count as 5-minute; uuid fallback key")
-    try expect(ClaudeTranscriptParser.event(fromLine: Data(#"{"type":"user","message":{"content":"usage assistant"}}"#.utf8)) == nil, "non-assistant lines ignored")
+    let userLine = Data(#"{"type":"user","timestamp":"2026-09-24T02:00:00Z","message":{"content":"assistant","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":5}}}"#.utf8)
+    try expect(ClaudeTranscriptParser.event(fromLine: userLine) == nil, "a quoted assistant value cannot turn a user message into billable usage")
     try expect(ClaudeTranscriptParser.event(fromLine: Data(#"{"type":"assistant","timestamp":"2026-09-24T02:00:00Z","message":{"model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}"#.utf8)) == nil, "zero-usage entries ignored")
 
     // Codex: model from turn_context; long-context tier above 272K prompt tokens.

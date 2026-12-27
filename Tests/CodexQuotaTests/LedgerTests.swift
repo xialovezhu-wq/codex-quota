@@ -1,5 +1,4 @@
 import Foundation
-import CoreGraphics
 import CodexQuotaCore
 
 @MainActor
@@ -84,8 +83,9 @@ func runLedgerTests() throws {
         let result = scanner.scan(now: now)
         try expect(result.codex.totalTokens == 100 && result.codex.requests == 1 && result.health.mirrors == 1, "both mirror orders retract across incremental passes")
         try append(file, [legacy(150, last: 50)])
-        try expect(scanner.scan(now: now).codex.totalTokens == 150, "independent legacy-only request in mixed file survives")
-        try expect(scanner.scan(now: now, rebuild: true).codex == scanner.scan(now: now).codex, "rebuild and increment agree")
+        let incremental = scanner.scan(now: now).codex
+        try expect(incremental.totalTokens == 150, "independent legacy-only request in mixed file survives")
+        try expect(scanner.scan(now: now, rebuild: true).codex == incremental, "rebuild and increment agree")
     }
     do {
         let (file, scanner) = try fixture("cross-file")

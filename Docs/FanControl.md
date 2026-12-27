@@ -21,10 +21,7 @@
 
 ```sh
 swift build
-swift run CodexQuotaTests
-zsh Scripts/test-app-lifecycle.sh
-./Scripts/test-fake-server.sh
-zsh Scripts/test-fan-helper.sh
+zsh Scripts/test-all.sh
 zsh Scripts/package-app.sh ./dist
 ```
 
