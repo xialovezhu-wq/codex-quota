@@ -146,6 +146,18 @@ public final class TokenUsageScanner {
         }
     }
     private enum ScanError: Error { case stat, changedWhileReading }
+    /// A possible overlap, never a request identity. Both sources supply a normalized model.
+    private struct RouterCounters: Hashable {
+        let model: String
+        let promptTokens, cacheRead, output: Int64
+
+        init(model: String, event: UsageEvent) {
+            self.model = model
+            promptTokens = event.promptTokens
+            cacheRead = event.cacheRead
+            output = event.output
+        }
+    }
     public var onProgress: (@Sendable (DailyTokenUsage) -> Void)?
     private var modificationHints: [String: Date] = [:]
     private let roots: [Root]
@@ -338,7 +350,7 @@ public final class TokenUsageScanner {
         var linkedRouterIDs = Set<String>()
         let byRequest = Dictionary(uniqueKeysWithValues: evidence.router.map { ($0.id, $0) })
         let byResponse = Dictionary(grouping: evidence.router.filter { $0.response != nil }, by: { $0.response! })
-        let byModel = Dictionary(grouping: evidence.router, by: { $0.event.model })
+        lazy var routerCounters = Set(evidence.router.lazy.map { RouterCounters(model: $0.event.model, event: $0.event) })
         var models = Set<String>()
         for row in codexEvents where row.event.timestamp >= interval.start && row.event.timestamp < interval.end {
             var event = row.event
@@ -401,10 +413,7 @@ public final class TokenUsageScanner {
                         apiEvent.serviceTier = tier; apiEvent.serviceTierFromSettings = exact.event.serviceTierFromSettings
                     }
                 } else if row.event.model.lowercased().hasPrefix("personal-openai/"),
-                          byModel[model]?.contains(where: {
-                              $0.event.promptTokens == event.promptTokens && $0.event.cacheRead == event.cacheRead
-                                && $0.event.output == event.output
-                          }) == true {
+                          routerCounters.contains(RouterCounters(model: model, event: event)) {
                     // Without a shared ID, matching counters only flag a possible mirror. Keep
                     // the rollout in the diagnostic ledger and book the actual router receipts.
                     bill.possibleRouterOverlap += 1

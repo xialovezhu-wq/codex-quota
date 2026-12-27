@@ -77,6 +77,35 @@ func runLocalBillingTests() throws {
     try expect(tomorrow.all.requests == 0 && tomorrow.cacheReserveUSD == 0 && tomorrow.unmeteredAPIRuns == 0,
                "Beijing day changes clear both spend and pending receipts")
 
+    let routed = "personal-openai/gpt-6.2-sol"
+    let samples = [
+        ("anonymous", "PERSONAL-OPENAI/GPT-6.2-SOL-2026-11-01", 100, 10, 2),
+        ("plain", "gpt-6.2-sol", 100, 10, 2),
+        ("model", "personal-openai/unlisted-model", 100, 10, 2),
+        ("input", routed, 101, 10, 2),
+        ("cached", routed, 100, 9, 2),
+        ("output", routed, 100, 10, 3),
+        ("exact", routed, 100, 10, 2)
+    ]
+    let rollouts = samples.map { id, modelID, input, cached, output in
+        var payload: [String: Any] = [
+            "response_id": id, "thread_id": thread, "session_id": thread, "model": modelID,
+            "usage": ["input_tokens": input, "cached_input_tokens": cached, "output_tokens": output]
+        ]
+        if id == "exact" { payload["router_request_id"] = "router-A" }
+        return line("token_usage_record", payload)
+    }
+    var second = receipt
+    second["requestId"] = "router-C"
+    try write([receipt, second], to: routerFile)
+    try write([rows[0]] + rollouts, to: sessions.appendingPathComponent("test.jsonl"))
+    let overlap = try scan().billing.unwrap("router counter matching")
+    try expect(overlap.possibleRouterOverlap == 1 && overlap.pendingRouterTokens == 102,
+               "only a routed model with matching normalized ID, input, cached and output counters is ambiguous")
+    try expect(overlap.routerRequests == 1 && overlap.api.requests == 6 && overlap.api.unpricedTokens == 102
+               && overlap.unresolved.requests == 1 && overlap.all.totalTokens == 716,
+               "an exact request links only its own receipt, leaving the other equal-counter receipt billable")
+
     var parser = CodexRolloutParser()
     _ = parser.event(fromLine: try JSONSerialization.data(withJSONObject: turn(keyTurn)))
     var nested = usage
