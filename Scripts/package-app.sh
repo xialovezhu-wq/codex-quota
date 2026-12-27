@@ -6,7 +6,7 @@ output_dir="${1:-${project_dir}/dist}"
 app_path="${output_dir}/Codex 余量.app"
 
 cd "$project_dir"
-swift build -c release
+swift build -c release --product CodexQuotaApp
 
 rm -rf "$app_path"
 mkdir -p "$app_path/Contents/MacOS" "$app_path/Contents/Resources"
