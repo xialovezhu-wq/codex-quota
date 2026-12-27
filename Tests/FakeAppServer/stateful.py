@@ -29,6 +29,8 @@ for raw in sys.stdin:
     if method == 'initialize':
         emit({'id': request['id'], 'result': {'userAgent': 'fixture-controlled'}})
     elif method == 'account/read':
+        if c.get('notifyBeforeSignOut'):
+            emit({'method': 'account/rateLimits/updated', 'params': {}})
         emit({'id': request['id'], 'result': account(c.get('routing', 'A'), c.get('mode', 'chatgpt'))})
         if late_usage is not None:
             emit(usage(late_usage, 999999))

@@ -50,6 +50,7 @@ final class CodexAppServerProvider: QuotaProvider {
     private var pollTask: Task<Void, Never>?
     private var restartTask: Task<Void, Never>?
     private var notificationRefreshTask: Task<Void, Never>?
+    private var notificationRefreshDue = false
     private var initializationTimeoutTask: Task<Void, Never>?
     private var backoff: BackoffSchedule
     private let executableOverride: URL?
@@ -93,10 +94,8 @@ final class CodexAppServerProvider: QuotaProvider {
         stopped = true
         restartTask?.cancel()
         pollTask?.cancel()
-        notificationRefreshTask?.cancel()
         restartTask = nil
         pollTask = nil
-        notificationRefreshTask = nil
         terminateCurrentProcess()
     }
 
@@ -249,6 +248,8 @@ final class CodexAppServerProvider: QuotaProvider {
         for line in lineBuffer.append(data) {
             consumeLine(line)
         }
+        // Process any newer notification or account change in this batch first.
+        refreshIfDue()
     }
 
     private func consumeLine(_ line: Data) {
@@ -355,17 +356,27 @@ final class CodexAppServerProvider: QuotaProvider {
         }
 
         if header.method == "account/rateLimits/updated" {
-            notificationRefreshTask?.cancel()
+            cancelNotificationRefresh()
             notificationRefreshTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(500))
                 guard !Task.isCancelled, let self else { return }
-                while !Task.isCancelled, self.hasPending(.quota) {
-                    try? await Task.sleep(for: .milliseconds(100))
-                }
-                guard !Task.isCancelled else { return }
-                self.requestRateLimits()
+                self.notificationRefreshTask = nil
+                self.notificationRefreshDue = true
+                self.refreshIfDue()
             }
         }
+    }
+
+    private func refreshIfDue() {
+        guard notificationRefreshDue, !hasPending(.quota) else { return }
+        notificationRefreshDue = false
+        requestRateLimits()
+    }
+
+    private func cancelNotificationRefresh() {
+        notificationRefreshTask?.cancel()
+        notificationRefreshTask = nil
+        notificationRefreshDue = false
     }
 
     private func handleRateLimitError(_ error: RateLimitDecodeError) {
@@ -398,6 +409,7 @@ final class CodexAppServerProvider: QuotaProvider {
     }
 
     private func invalidateIdentity() {
+        cancelNotificationRefresh()
         authGeneration += 1
         accountFingerprint = nil
         identity?.authGeneration = authGeneration
@@ -492,6 +504,7 @@ final class CodexAppServerProvider: QuotaProvider {
 
     private func scheduleRestart() {
         guard !stopped, restartTask == nil else { return }
+        cancelNotificationRefresh()
         pollTask?.cancel()
         pollTask = nil
         let delay = backoff.next()
@@ -514,6 +527,7 @@ final class CodexAppServerProvider: QuotaProvider {
     }
 
     private func terminateCurrentProcess() {
+        cancelNotificationRefresh()
         generation += 1
         initializationTimeoutTask?.cancel()
         initializationTimeoutTask = nil

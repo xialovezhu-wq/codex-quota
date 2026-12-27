@@ -448,7 +448,7 @@ private func usageTimeoutAndPermissionIsolation() async throws {
 @MainActor
 private func accountUpdateRejectsLateResponses() async throws {
     let fake = try ControlledServer(["usage": "switch-late"])
-    let provider = CodexAppServerProvider(executableURL: fake.executable, pollInterval: .milliseconds(150))
+    let provider = CodexAppServerProvider(executableURL: fake.executable)
     defer { provider.stop(); try? FileManager.default.removeItem(at: fake.directory) }
     var values: [Int64] = []
     var identities: [OfficialIdentityContext] = []
@@ -465,11 +465,16 @@ private func accountUpdateRejectsLateResponses() async throws {
     try fake.set(["tokens": 25, "routing": "B"])
     provider.refresh()
     try await eventually({ values.last == 25 }, "server correction can lower an existing day's value")
-    try fake.set(["mode": "signedOut"])
+    try fake.set(["mode": "signedOut", "notifyBeforeSignOut": true])
     var signedOut = false
     provider.onEvent = { if case .state(.signedOut) = $0 { signedOut = true } }
     provider.refresh()
     try await eventually({ signedOut }, "account null invalidates official data")
+    let log = fake.directory.appendingPathComponent("calls.jsonl")
+    let atSignOut = try Data(contentsOf: log)
+    try await Task.sleep(for: .milliseconds(650))
+    let afterDebounce = try Data(contentsOf: log)
+    try expect(afterDebounce == atSignOut, "old quota notifications cannot refresh a signed-out account")
 }
 
 @MainActor
