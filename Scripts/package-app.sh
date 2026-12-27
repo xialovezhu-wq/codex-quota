@@ -8,8 +8,8 @@ helper_id="com.xiazhibin.codexquota.fan-helper"
 
 cd "$project_dir"
 mkdir -p "$output_dir"
-swift build -c release
-binary_dir="$(swift build -c release --show-bin-path)"
+swift build -c release --product CodexQuotaApp
+binary_dir="$(swift build -c release --product CodexQuotaApp --show-bin-path)"
 
 # Build in a staging bundle. Never delete the last runnable package on a build/signing failure.
 stage_dir="$(mktemp -d "${output_dir:A}/.quota-package.XXXXXX")"
