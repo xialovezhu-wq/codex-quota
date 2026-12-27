@@ -6,15 +6,23 @@ public struct JSONLineBuffer: Sendable {
     public init() {}
 
     public mutating func append(_ data: Data) -> [Data] {
-        buffer.append(data)
+        // The saved prefix has no LF. Search only the new bytes, even when
+        // a response spans many pipe reads, and never shift a coalesced tail.
         var lines: [Data] = []
-
-        while let newline = buffer.firstIndex(of: 0x0A) {
-            let line = Data(buffer[..<newline])
-            buffer.removeSubrange(...newline)
-            if !line.isEmpty {
-                lines.append(line)
+        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            guard let base = bytes.baseAddress else { return }
+            var start = 0
+            while start < bytes.count,
+                  let lf = memchr(base + start, 0x0A, bytes.count - start) {
+                let end = base.distance(to: lf)
+                buffer.append(contentsOf: bytes[start..<end])
+                if !buffer.isEmpty {
+                    lines.append(buffer)
+                    buffer = Data()
+                }
+                start = end + 1
             }
+            buffer.append(contentsOf: bytes[start...])
         }
         return lines
     }
