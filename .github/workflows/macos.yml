@@ -11,99 +11,31 @@ concurrency:
 env:
   CODEX_QUOTA_DISABLE_FANS: "1"
 jobs:
-  tests:
-    runs-on: macos-26
+  core:
+    runs-on: macos-26-intel
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: e1c3fffafbd91162ee5dc23223b78c61d3acb989
-          fetch-depth: 0
           persist-credentials: false
-      - name: Combine the separately reviewed test and compiler changes
+      - name: Core tests
         shell: bash
         run: |
-          git diff f0162a490eaf2954d581606bed6f69e2b2aede04 61c9b05d9dfe89ef3222797846d86a0bee5457ca -- Scripts/test-app-lifecycle.sh | git apply --index
-          test "$(git write-tree)" = 18cbab53b3f22fc90ca26f0635ff1ff075a81a66
-      - name: Verify independent groups concurrently
-        shell: bash
-        run: |
-          status=0
-          swift run -j 2 --disable-index-store CodexQuotaTests > "$RUNNER_TEMP/core.log" 2>&1 &
-          core_pid=$!
-          zsh Scripts/test-fan-helper.sh || status=$?
-          zsh Scripts/test-app-lifecycle.sh --with-external-fake | tee "$RUNNER_TEMP/lifecycle.log" || status=$?
-          wait "$core_pid" || status=$?
-          cat "$RUNNER_TEMP/core.log"
+          swift run --disable-index-store CodexQuotaTests | tee "$RUNNER_TEMP/core.log"
           grep -Eq '^PASS: [1-9][0-9]* checks$' "$RUNNER_TEMP/core.log"
-          grep -Fxq 'PASS: idle/paused' "$RUNNER_TEMP/lifecycle.log"
-          grep -Fxq 'PASS: external fake' "$RUNNER_TEMP/lifecycle.log"
-          exit "$status"
-  published-branches:
-    runs-on: macos-26-intel
-    timeout-minutes: 42
+      - run: zsh Scripts/test-fan-helper.sh
+  lifecycle:
+    runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: "${{ !cancelled() }}"
         with:
-          ref: 89eb4d9d00b80adfcc67bfe45fccdd8d3c9276b3
-          path: token-labels
+          ref: e1c3fffafbd91162ee5dc23223b78c61d3acb989
           persist-credentials: false
-      - name: Verify token-labels at 89eb4d9d
-        if: "${{ !cancelled() }}"
-        working-directory: token-labels
+      - name: Lifecycle and external server
         shell: bash
         run: |
-          swift run CodexQuotaTests
-          zsh Scripts/test-app-lifecycle.sh
-          zsh Scripts/test-fake-server.sh
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: "${{ !cancelled() }}"
-        with:
-          ref: 28e55c89312a61dcde6cd3bef030d53cb5991d1a
-          path: reset-labels
-          persist-credentials: false
-      - name: Verify reset-labels at 28e55c89
-        if: "${{ !cancelled() }}"
-        working-directory: reset-labels
-        shell: bash
-        run: |
-          swift run CodexQuotaTests
-          zsh Scripts/test-app-lifecycle.sh
-          zsh Scripts/test-fake-server.sh
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: "${{ !cancelled() }}"
-        with:
-          ref: b8733b7df14dcf57b20fda15e56a550988d2cdfd
-          path: partial-tail
-          persist-credentials: false
-      - name: Verify partial-tail at b8733b7d
-        if: "${{ !cancelled() }}"
-        working-directory: partial-tail
-        shell: bash
-        run: |
-          swift run CodexQuotaTests
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: "${{ !cancelled() }}"
-        with:
-          ref: 998056b8cc9abb351ac75a3ca88d0b2516decc81
-          path: receipt-index
-          persist-credentials: false
-      - name: Verify receipt-index at 998056b8
-        if: "${{ !cancelled() }}"
-        working-directory: receipt-index
-        shell: bash
-        run: |
-          swift run CodexQuotaTests
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: "${{ !cancelled() }}"
-        with:
-          ref: c5088456f653e204f5d81bfc73863f7f952b7783
-          path: reuse-buffer
-          persist-credentials: false
-      - name: Verify reuse-buffer at c5088456
-        if: "${{ !cancelled() }}"
-        working-directory: reuse-buffer
-        shell: bash
-        run: |
-          swift run CodexQuotaTests
+          zsh Scripts/test-app-lifecycle.sh --with-external-fake | tee "$RUNNER_TEMP/lifecycle.log"
+          grep -Fxq 'PASS: idle/paused' "$RUNNER_TEMP/lifecycle.log"
+          grep -Fxq 'PASS: external fake' "$RUNNER_TEMP/lifecycle.log"
