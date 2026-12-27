@@ -756,6 +756,14 @@ private func pricePresentation() async throws {
 }
 
 @MainActor
+private func footerClockUsesFixedShanghaiSeconds() async throws {
+    try expect(UsageFormatting.clock(Date(timeIntervalSince1970: 0)) == "08:00:00",
+               "footer clock keeps the fixed Shanghai timezone at the epoch boundary")
+    try expect(UsageFormatting.clock(Date(timeIntervalSince1970: 86_399)) == "07:59:59",
+               "footer clock keeps second precision across the local-day boundary")
+}
+
+@MainActor
 private func dailyAPIBudget() async throws {
     let suite = "quota-budget-" + UUID().uuidString
     let defaults = UserDefaults(suiteName: suite)!
@@ -897,6 +905,7 @@ private enum LifecycleTests {
             ("source menu snapshot", sourceMenuRemainsOpenAcrossUpdates),
             ("daily API budget", dailyAPIBudget),
             ("full prices and partial coverage", pricePresentation),
+            ("fixed footer clock", footerClockUsesFixedShanghaiSeconds),
             ("fan panel/timer/frame compatibility", fanPanelPreservesLockTimerAndLegacyFrame),
             ("local monitor freshness", localMonitorFreshnessAndAppend),
             ("automatic live usage", automaticLiveUsage),

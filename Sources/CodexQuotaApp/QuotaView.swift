@@ -449,6 +449,14 @@ struct QuotaView: View {
 }
 
 enum UsageFormatting {
+    private static let clockFormatter: DateFormatter = {
+        let clock = DateFormatter()
+        clock.locale = Locale(identifier: "en_US_POSIX")
+        clock.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        clock.dateFormat = "HH:mm:ss"
+        return clock
+    }()
+
     static func money(_ tally: TokenTally, rate: ExchangeRate) -> String {
         UsagePrice(tally, rate: rate).spoken
     }
@@ -463,11 +471,7 @@ enum UsageFormatting {
         count.formatted(.number.locale(Locale(identifier: "en_US")))
     }
     static func clock(_ date: Date) -> String {
-        let clock = DateFormatter()
-        clock.locale = Locale(identifier: "en_US_POSIX")
-        clock.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        clock.dateFormat = "HH:mm:ss"
-        return clock.string(from: date)
+        clockFormatter.string(from: date)
     }
 }
 
