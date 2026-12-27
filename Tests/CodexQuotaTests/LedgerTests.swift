@@ -106,6 +106,21 @@ func runLedgerTests() throws {
         try expect(reset.codex.totalTokens == 300 && reset.health.parser.resets == 1, "counter reset does not reuse an earlier total identity")
     }
     do {
+        let (file, _) = try fixture("large-complete-line")
+        let scanner = TokenUsageScanner(roots: [.init(source: .codex, directory: file.deletingLastPathComponent())])
+        try write(file, [meta(), turn(), record("before")])
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(try record("large", n: 200).utf8.dropLast()))
+        let spaces = Data(repeating: 32, count: 1 << 20)
+        for _ in 0..<16 { try handle.write(contentsOf: spaces) }
+        try handle.close()
+        try append(file, ["}", record("after", n: 300)])
+        let result = scanner.scan(now: now)
+        try expect(result.codex.totalTokens == 600 && result.codex.requests == 3 && result.health.parser.parseFailures == 0,
+                   "a record larger than the reservation retains both ends and the next record")
+    }
+    do {
         let (file, scanner) = try fixture("midnight")
         let before = "2026-10-25T15:59:00Z"
         try write(file, [meta(time: before), turn(), legacy(100, last: 100, time: before), legacy(200, last: 100)])

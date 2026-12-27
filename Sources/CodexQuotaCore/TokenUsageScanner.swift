@@ -541,7 +541,8 @@ public final class TokenUsageScanner {
             cursors[path] = cursor; return
         }
         try file.seek(toOffset: cursor.offset)
-        var buffer = Data()
+        // Cap only the initial reservation. Longer records can still grow across reads.
+        var buffer = Data(capacity: Int(min(signature.size - cursor.offset, 16 << 20)))
         var remaining = signature.size - cursor.offset
         while remaining > 0 {
             try autoreleasepool {
@@ -563,7 +564,9 @@ public final class TokenUsageScanner {
                     if cursor.head.count < 4096 { cursor.head.append(complete.prefix(4096 - cursor.head.count)) }
                     if complete.count >= 4096 { cursor.tail = Data(complete.suffix(4096)) }
                     else { cursor.tail.append(complete); cursor.tail = Data(cursor.tail.suffix(4096)) }
-                    buffer = Data(buffer[start...])
+                    // Release the shared prefix before compacting, so Data can reuse its storage.
+                    _ = consume complete
+                    buffer.removeSubrange(buffer.startIndex..<start)
                 }
             }
         }
