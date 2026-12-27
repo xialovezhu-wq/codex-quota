@@ -7,15 +7,17 @@ trap 'rm -rf "$temporary_dir"' EXIT
 
 # Compile the actual controller/provider without AppDelegate or any GUI startup.
 # This needs only the installed Swift toolchain, not XCTest/Swift Testing.
-swiftc -swift-version 6 -emit-module -emit-library -module-name CodexQuotaCore \
+# Each run builds from scratch. Compile each module once with debug checks intact.
+swift_flags=(-j 2 -whole-module-optimization -Onone -swift-version 6)
+swiftc "${swift_flags[@]}" -emit-module -emit-library -module-name CodexQuotaCore \
   "$project_dir"/Sources/CodexQuotaCore/*.swift \
   -emit-module-path "$temporary_dir/CodexQuotaCore.swiftmodule" \
   -o "$temporary_dir/libCodexQuotaCore.dylib"
-swiftc -swift-version 6 -emit-module -emit-library -module-name CodexQuotaFans \
+swiftc "${swift_flags[@]}" -emit-module -emit-library -module-name CodexQuotaFans \
   "$project_dir"/Sources/CodexQuotaFans/*.swift \
   -emit-module-path "$temporary_dir/CodexQuotaFans.swiftmodule" \
   -o "$temporary_dir/libCodexQuotaFans.dylib"
-swiftc -swift-version 6 -D DEBUG -parse-as-library \
+swiftc "${swift_flags[@]}" -D DEBUG -parse-as-library \
   -I "$temporary_dir" -L "$temporary_dir" -lCodexQuotaCore -lCodexQuotaFans \
   -Xlinker -rpath -Xlinker "$temporary_dir" \
   "$project_dir/Sources/CodexQuotaApp/EyeRestController.swift" \
