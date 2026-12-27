@@ -543,6 +543,7 @@ public final class TokenUsageScanner {
         try file.seek(toOffset: cursor.offset)
         var buffer = Data()
         var remaining = signature.size - cursor.offset
+        var deferredBytes: UInt64?
         while remaining > 0 {
             try autoreleasepool {
                 try Task.checkCancellation()
@@ -565,9 +566,14 @@ public final class TokenUsageScanner {
                     else { cursor.tail.append(complete); cursor.tail = Data(cursor.tail.suffix(4096)) }
                     buffer = Data(buffer[start...])
                 }
+                if deferredBytes == nil, buffer.count >= 4 << 20, remaining >= 4 << 20 {
+                    let count = try unfinishedSuffix(file, from: signature.size - remaining, to: signature.size)
+                    deferredBytes = count
+                    remaining -= count
+                }
             }
         }
-        cursor.incomplete = !buffer.isEmpty
+        cursor.incomplete = !buffer.isEmpty || (deferredBytes ?? 0) > 0
         // A concurrent append is allowed only after validating the consumed snapshot. A replacement
         // or rewrite cannot publish a mixture of two file generations.
         let after = try Signature(file)
@@ -587,6 +593,29 @@ public final class TokenUsageScanner {
         cursor.signature = signature // any concurrent append is read on the next pass
         cursors[path] = cursor
         if persist { saveCache(path, cursor: cursor) }
+    }
+
+    // Skip only blocks proven to contain no LF. The normal reader still consumes the
+    // block with the last LF and resumes from the complete prefix after an append.
+    private func unfinishedSuffix(_ file: FileHandle, from start: UInt64, to end: UInt64) throws -> UInt64 {
+        let fd = file.fileDescriptor
+        var last: UInt8 = 0
+        guard pread(fd, &last, 1, off_t(end - 1)) == 1, last != 10 else { return 0 }
+        var scratch = Data(count: 1 << 20)
+        return try scratch.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            guard let base = bytes.baseAddress else { return 0 }
+            var upper = end
+            while upper > start {
+                try Task.checkCancellation()
+                let count = Int(min(upper - start, UInt64(bytes.count)))
+                let lower = upper - UInt64(count)
+                // pread leaves the sequential offset intact, including on short reads.
+                guard pread(fd, base, count, off_t(lower)) == count else { return 0 }
+                if memchr(base, 10, count) != nil { break }
+                upper = lower
+            }
+            return end - upper
+        }
     }
 
     private func nextNewline(in data: Data, from start: Int) -> Int? {

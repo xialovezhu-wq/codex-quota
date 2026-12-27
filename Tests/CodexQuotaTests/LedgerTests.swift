@@ -161,6 +161,26 @@ func runLedgerTests() throws {
                    "a child without speed evidence cannot inherit either a tagged or untagged setting from the copied parent")
     }
     do {
+        let (file, _) = try fixture("large-incomplete-tail")
+        let scanner = TokenUsageScanner(roots: [.init(source: .codex, directory: file.deletingLastPathComponent())],
+                                        readChunkSize: 1 << 20)
+        // The last LF sits immediately before a whole number of reverse-read blocks.
+        try write(file, [meta(), turn(), String(repeating: " ", count: 5 << 20) + record("first", n: 30)])
+        let pending = Data(try record("pending", n: 70).utf8)
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(repeating: 32, count: (4 << 20) - pending.count))
+        try handle.write(contentsOf: pending)
+        let first = scanner.scan(now: now)
+        try expect(first.codex.totalTokens == 30 && first.health.incompleteLines == 1,
+                   "a complete record before a large unfinished suffix is retained")
+        try handle.write(contentsOf: Data([10]))
+        try handle.close()
+        let finished = scanner.scan(now: now)
+        try expect(finished.codex.totalTokens == 100 && finished.codex.requests == 2 && finished.health.incompleteLines == 0,
+                   "a deferred record is included once when its LF arrives")
+    }
+    do {
         let (file, scanner) = try fixture("replacement")
         try write(file, [meta(), turn(), record("one", n: 100)])
         _ = scanner.scan(now: now)
