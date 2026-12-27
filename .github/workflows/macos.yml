@@ -29,11 +29,7 @@ jobs:
           zsh Scripts/test-app-lifecycle.sh --with-external-fake | tee "$RUNNER_TEMP/lifecycle.log" || status=$?
           wait "$core_pid" || status=$?
           cat "$RUNNER_TEMP/core.log"
-          grep -Eq '^PASS: [1-9][0-9]* checks
-          grep -Fxq 'PASS: idle/paused' "$RUNNER_TEMP/lifecycle.log"
-          grep -Fxq 'PASS: external fake' "$RUNNER_TEMP/lifecycle.log"
-          exit "$status"
- "$RUNNER_TEMP/core.log"
+          grep -Eq '^PASS: [1-9][0-9]* checks$' "$RUNNER_TEMP/core.log"
           grep -Fxq 'PASS: idle/paused' "$RUNNER_TEMP/lifecycle.log"
           grep -Fxq 'PASS: external fake' "$RUNNER_TEMP/lifecycle.log"
           exit "$status"
