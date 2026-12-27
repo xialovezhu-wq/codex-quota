@@ -238,10 +238,11 @@ final class QuotaPadService {
         if let bill=state.displayedBilling,let usage=state.todayUsage{
             let fx=state.exchangeRate.usdToCNY
             func tally(_ value:TokenTally)->[String:Any]{
-                let models=value.modelBreakdown.map { k,v -> [String:Any] in
+                let ranked=value.modelBreakdown.sorted { $0.value.totalTokens > $1.value.totalTokens }
+                let models=ranked.prefix(20).map { k,v -> [String:Any] in
                     let label=k.range(of:"^(gpt-|codex-|o[1-9])[a-z0-9._-]{0,45}$",options:.regularExpression) != nil ? k:"Unknown model"
                     return ["name":label,"tokens":v.totalTokens,"requests":v.requests,"yuan":v.usd*fx,"unpriced":v.unpricedTokens]
-                }.sorted{($0["tokens"] as? Int64 ?? 0)>($1["tokens"] as? Int64 ?? 0)}
+                }
                 let tiers:[(OpenAIServiceTier,String)]=[(.standard,"Standard"),(.fast,"Fast"),(.ultrafast,"Ultra Fast"),(.unknown,"Unknown tier")]
                 let rows:[Any]=tiers.compactMap{tier,name -> [String:Any]? in
                     let item=value.tier(tier)
@@ -252,7 +253,7 @@ final class QuotaPadService {
                 return ["tokens":value.totalTokens,"cached":value.cacheReadTokens,"input":value.uncachedInputTokens,
                         "written":value.cacheWriteTokens,"output":value.outputTokens,"requests":value.requests,
                         "unpriced":value.unpricedTokens,"yuan":value.usd*fx,"assumed":value.assumedTierRequests,
-                        "models":Array(models.prefix(20)),"tiers":rows]
+                        "models":models,"tiers":rows]
             }
             data["day"]=["day":usage.day,"at":usage.scannedAt.timeIntervalSince1970,"checking":usage.health.inProgress,
                 "partial":usage.health.status != .complete,"all":tally(bill.all),"subscription":tally(bill.subscription),

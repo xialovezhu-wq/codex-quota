@@ -876,6 +876,26 @@ private func dashboardProjection() async throws {
     }
     try expect(state.keyboardCleaning.status == .idle,"keyboard remained live")
     try expect(state.eyeRestPresentation.phase == .idle,"test did not activate an actual reminder")
+
+    var bill = DailyBilling()
+    for i in 0..<22 {
+        let model = i >= 20 ? "private/\(i)" : "gpt-fixture-\(i)"
+        var event = UsageEvent(source: .codex, key: String(i), timestamp: now, model: model)
+        event.uncachedInput = Int64(max(2, i))
+        bill.api.add(event)
+    }
+    var usage = DailyTokenUsage(day: TokenFormatting.beijingDay(for: now), scannedAt: now)
+    usage.billing = bill
+    state.qaInject(codex: quota, codexState: .live, claude: nil, claudeState: .unsupported, todayUsage: usage)
+    let day = channel.packet()["day"] as? [String: Any]
+    let api = day?["api"] as? [String: Any]
+    let rows = api?["models"] as? [[String: Any]] ?? []
+    let firstTie = bill.api.modelBreakdown.first { $0.value.totalTokens == 2 }?.key
+    try expect(rows.count == 20 && rows.compactMap { $0["tokens"] as? Int64 } == Array((Int64(2)...21).reversed()),
+               "the model limit applies after ranking and leaves equal masked labels separate")
+    try expect(rows.prefix(2).allSatisfy { $0["name"] as? String == "Unknown model" }
+               && rows.last?["name"] as? String == firstTie && api?["tokens"] as? Int64 == bill.api.totalTokens,
+               "the cutoff preserves tie order, private labels and the full tally")
 }
 
 @main
