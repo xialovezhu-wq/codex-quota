@@ -69,6 +69,18 @@ func runTests() throws {
     try expect(expiredSnapshot.limitingWindow?.isExpired(at: now) == true, "expired reset")
 
     var lines = JSONLineBuffer()
+    let sliced = Data("xx\nfirst\n\nsecond\r\ntail".utf8).dropFirst(2)
+    try expect(lines.append(sliced) == [Data("first".utf8), Data("second\r".utf8)], "ignore empty lines and preserve CR on sliced input")
+    try expect(lines.append(Data()).isEmpty, "empty input leaves the partial line intact")
+    try expect(lines.append(Data([10])) == [Data("tail".utf8)], "LF alone finishes a buffered line")
+    let fragmented = Data(repeating: 65, count: 4096)
+    let waitedForLF = fragmented.allSatisfy { byte in lines.append(Data([byte])).isEmpty }
+    try expect(waitedForLF, "wait for LF across many fragments")
+    try expect(lines.append(Data([10, 10])) == [fragmented], "emit fragmented input once")
+    _ = lines.append(Data("abandoned".utf8))
+    lines.reset()
+    try expect(lines.append(Data("fresh\n".utf8)) == [Data("fresh".utf8)], "reset discards the previous connection's tail")
+
     try expect(lines.append(Data("{\"id\":1".utf8)).isEmpty, "fragment must buffer")
     let split = lines.append(Data("}\n{\"method\":\"updated\"}\npartial".utf8))
     try expect(split.count == 2, "coalesced JSONL must split")
