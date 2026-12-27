@@ -144,14 +144,21 @@ private struct FakeServer {
     init(respond: Bool, exitEarly: Bool = false, rateErrors: [String] = [], reportsOwnHome: Bool = false, usageError: Bool = false) throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        executable = directory.appendingPathComponent("fake-server.py")
+        let silent = !respond && !exitEarly
+        executable = directory.appendingPathComponent(silent ? "silent-server.sh" : "fake-server.py")
         log = directory.appendingPathComponent("calls.txt")
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         let logLiteral = String(data: try encoder.encode(log.path), encoding: .utf8)!
         let errorsLiteral = String(data: try encoder.encode(rateErrors), encoding: .utf8)!
         let homeLiteral = reportsOwnHome ? String(data: try encoder.encode(directory.path), encoding: .utf8)! : "None"
-        let source = """
+        // Record each request before the short handshake timeout, without starting Python.
+        let source = silent ? """
+        #!/bin/sh
+        while IFS= read -r line; do
+            printf '%s\\t%s\\n' "$$" "$line" >> "${0%/*}/calls.txt"
+        done
+        """ : """
         #!/usr/bin/env python3
         import json, os, sys, time
         path = \(logLiteral)
@@ -199,26 +206,49 @@ private struct FakeServer {
 @MainActor
 private func initializationTimeoutAndCancellation() async throws {
     let silent = try FakeServer(respond: false)
+    let timeout = Duration.milliseconds(120)
     let provider = CodexAppServerProvider(
         executableURL: silent.executable,
-        initializationTimeout: .milliseconds(120), restartDelays: [0.02]
+        initializationTimeout: timeout, restartDelays: [0.02]
     )
     defer { provider.stop(); try? FileManager.default.removeItem(at: silent.directory) }
     var states: [QuotaState] = []
-    provider.onEvent = { event in if case let .state(state) = event { states.append(state) } }
+    var firstOffline: Duration?
+    var unexpectedEOF = false
+    let started = ContinuousClock.now
+    provider.onEvent = { event in
+        if case let .state(state) = event {
+            states.append(state)
+            if state == .offline, firstOffline == nil { firstOffline = started.duration(to: .now) }
+        }
+        if case .usageState(.offline) = event { unexpectedEOF = true }
+    }
     provider.start()
     do {
-        try await eventually({ silent.launches >= 2 }, "silent initialize must time out and retry")
+        try await eventually({ silent.lines.count >= 2 }, "silent initialize must time out and retry")
     } catch {
-        print("silent fixture diagnostics: launches=\(silent.launches), events=\(states.count), first=\(states.prefix(4))")
+        print("silent fixture diagnostics: requests=\(silent.lines.count), events=\(states.count), first=\(states.prefix(4))")
         throw error
     }
-    try expect(states.contains(.offline), "initialization timeout must report offline")
     provider.stop()
-    let launchesAtStop = silent.launches
+    let statesAtStop = states
+    let log = try String(contentsOf: silent.log, encoding: .utf8)
+    struct Request: Decodable { let id: Int; let method: String }
+    var pids = Set<Int>()
+    for line in log.split(separator: "\n") {
+        let fields = line.split(separator: "\t", maxSplits: 1)
+        guard fields.count == 2, let pid = Int(fields[0]), pids.insert(pid).inserted else {
+            throw Failure.assertion("each retry must start a distinct server")
+        }
+        let request = try JSONDecoder().decode(Request.self, from: Data(fields[1].utf8))
+        try expect(request.id == 1 && request.method == "initialize", "silent handshake sent an unexpected request")
+    }
+    try expect(pids.count >= 2 && states.starts(with: [.connecting, .offline, .connecting]),
+               "two servers must receive initialize across an offline transition")
+    try expect((firstOffline ?? .zero) >= timeout && !unexpectedEOF, "retry must follow a timeout, not early EOF")
     try await Task.sleep(for: .milliseconds(200))
-    try expect(silent.launches == launchesAtStop, "stop cancels timeout and scheduled restart")
-    try expect(silent.lines.filter { !$0.hasPrefix("pid:") }.allSatisfy { $0 == "initialize" }, "silent handshake must not reach account calls")
+    let afterStop = try String(contentsOf: silent.log, encoding: .utf8)
+    try expect(log == afterStop && states == statesAtStop && !unexpectedEOF, "stop cancels timeout and scheduled restart")
 
     let responding = try FakeServer(respond: true)
     let connected = CodexAppServerProvider(
@@ -236,7 +266,7 @@ private func initializationTimeoutAndCancellation() async throws {
     try await eventually({ live }, "responding fixture must produce a quota snapshot")
     try await Task.sleep(for: .milliseconds(400))
     try expect(responding.launches == 1, "initialize response cancels its timeout")
-    try expect(responding.lines.filter { !$0.hasPrefix("pid:") } == ["initialize", "initialized", "account/read", "account/rateLimits/read", "account/usage/read"], "only initialization and the two read-only account methods are sent")
+    try expect(responding.lines.filter { !$0.hasPrefix("pid:") } == ["initialize", "initialized", "account/read", "account/rateLimits/read", "account/usage/read"], "only initialization and the three read-only account methods are sent")
     try expect(activity?.summary?.lifetimeTokens == 4_900_000_028, "official token response reaches the provider consumer")
     connected.stop()
     print("initialization: silent timeout/retry and response/stop cancellation passed using fake processes")
@@ -422,17 +452,55 @@ private struct ControlledServer {
 private func usageTimeoutAndPermissionIsolation() async throws {
     for (mode, expected) in [("silent", UsageFetchState.timedOut), ("forbidden", .permissionDenied)] {
         let fake = try ControlledServer(["usage": mode])
-        let provider = CodexAppServerProvider(executableURL: fake.executable, requestTimeout: .milliseconds(120), pollInterval: .milliseconds(80))
+        let requestTimeout: Duration = mode == "forbidden" ? .milliseconds(600) : .milliseconds(120)
+        let provider = CodexAppServerProvider(executableURL: fake.executable, requestTimeout: requestTimeout, pollInterval: .milliseconds(80))
         defer { provider.stop(); try? FileManager.default.removeItem(at: fake.directory) }
         var states: [UsageFetchState] = []
         var quotas = 0
+        var usageAttempts = 0
+        var quotaAtError: Int?
+        var started = 0
+        var identityReady = false
+        var disconnected = false
+        func diagnostics(_ stage: String) -> String {
+            "usage diagnostics mode=\(mode) stage=\(stage) states=\(states.map(\.rawValue)) quotas=\(quotas) usageAttempts=\(usageAttempts) quotaAtError=\(String(describing: quotaAtError)) started=\(started) disconnected=\(disconnected)"
+        }
         provider.onEvent = { event in
-            if case let .usageState(value) = event { states.append(value) }
+            if case .identity = event { identityReady = true }
+            if case .state(.connecting) = event { started += 1 }
+            if case .state(.offline) = event { disconnected = true }
+            if case let .usageState(value) = event {
+                states.append(value)
+                if value == .loading { usageAttempts += 1 }
+                if value == expected, usageAttempts > 0, quotaAtError == nil { quotaAtError = quotas }
+            }
             if case .snapshot = event { quotas += 1 }
         }
         provider.start()
-        try await eventually({ states.contains(expected) && quotas >= 2 }, "usage failure must stay independent from quota polling")
+        let startupDeadline = ContinuousClock.now + .seconds(5)
+        while !identityReady {
+            if ContinuousClock.now >= startupDeadline {
+                print(diagnostics("startup"))
+                throw Failure.assertion("fixture never reached its first account response")
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        do {
+            try await eventually({
+                guard let errorQuota = quotaAtError else { return false }
+                return states.contains(expected) && quotas >= 2 && quotas > errorQuota
+            }, "usage failure must stay independent from quota polling")
+        } catch {
+            let calls = (try? String(contentsOf: fake.directory.appendingPathComponent("calls.jsonl"), encoding: .utf8)) ?? ""
+            print(diagnostics("business") + " calls=\(calls.replacingOccurrences(of: "\\n", with: ";"))")
+            throw error
+        }
         try expect(!states.contains(.signedOut), "permission/timeout is not logout")
+        try expect(!states.contains(.live), "usage request must receive the expected error, not a live response")
+        let calls = try String(contentsOf: fake.directory.appendingPathComponent("calls.jsonl"), encoding: .utf8)
+        let usageCallCount = calls.split(separator: "\n").filter { $0.contains("account/usage/read") }.count
+        try expect(usageAttempts == 1 && usageCallCount == 1, "usage request must be sent once and receive its typed error")
+        try expect(started == 1 && !disconnected, "usage failure must not restart or disconnect the provider")
     }
     let fake = try ControlledServer(["mode": "apiKey"])
     let provider = CodexAppServerProvider(executableURL: fake.executable)
@@ -881,6 +949,8 @@ private func dashboardProjection() async throws {
 @main
 private enum LifecycleTests {
     @MainActor static func main() async throws {
+        let filter = CommandLine.arguments.dropFirst().first
+        var ranTest = false
         var failures = 0
         for (name, test) in [
             ("idle/paused", idleAndPausedDoNotPollOrPublish),
@@ -911,10 +981,16 @@ private enum LifecycleTests {
             ("EOF cleanup", eofDetachesReadersOnce),
             ("external fake", externalFakeServer),
         ] {
-            if name == "external fake", ProcessInfo.processInfo.environment["CODEX_QUOTA_EXTERNAL_FAKE"] == nil { continue }
-            if let filter = CommandLine.arguments.dropFirst().first, !name.contains(filter) { continue }
+            if let filter, !name.contains(filter) { continue }
+            if name == "external fake", filter != name,
+               ProcessInfo.processInfo.environment["CODEX_QUOTA_EXTERNAL_FAKE"] == nil { continue }
+            ranTest = true
             do { try await test(); print("PASS: \(name)") }
             catch { failures += 1; print("FAIL: \(name): \(error)") }
+        }
+        guard ranTest else {
+            print("FAIL: no lifecycle tests matched the filter")
+            exit(1)
         }
         if failures > 0 { exit(1) }
     }
@@ -1012,7 +1088,9 @@ private func pricingCatalogDiscovery() async throws {
 @MainActor
 private func automaticOfficialPricing() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("auto-pricing-\(UUID())")
-    let defaults = UserDefaults(suiteName: "test-pricing-" + UUID().uuidString)!
+    let suite = "test-pricing-" + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
     let home = dir.appendingPathComponent("home")
     let today = home.appendingPathComponent("sessions/" + TokenFormatting.beijingDay(for: Date()).replacingOccurrences(of: "-", with: "/"))
     let cache = PriceCache(directory: dir.appendingPathComponent("cache"))

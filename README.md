@@ -120,10 +120,12 @@ swift run CodexQuotaApp
 ## 验证
 
 ```sh
-swift run CodexQuotaTests
-zsh Scripts/test-app-lifecycle.sh
-./Scripts/test-fake-server.sh
+zsh Scripts/test-all.sh
 ```
+
+该命令依次运行核心测试、生命周期测试、外部假服务器测试和离线风扇助手回归。生命周期和假服务器共用一次编译，各自在独立进程里运行，临时文件在退出时清理。
+
+单独验证时可用 `zsh Scripts/test-app-lifecycle.sh`、`./Scripts/test-fake-server.sh`，或用 `zsh Scripts/test-app-lifecycle.sh --with-external-fake` 一次跑完两组。生命周期测试支持按名称筛选，例如 `zsh Scripts/test-app-lifecycle.sh "EOF cleanup"`。未匹配到任何用例会返回失败。
 
 假服务器及生命周期检查完全在后台运行实际 Provider，不创建 GUI、启动模型任务或抢焦点。调试构建设置 `CODEX_QUOTA_QA_RENDER=<目录>` 可离线渲染卡片状态；`CODEX_QUOTA_QA_SCAN=1` 可只读扫描本机日志。QA 的额度、汇率与部分状态是 fixtures；提供真实用量 JSON 时解码失败会报错，不静默替换成演示数据。真实账户读取与合成样例分别记录，测试通过不代表与账户账单完全一致。
 

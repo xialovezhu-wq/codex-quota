@@ -2,6 +2,10 @@
 set -euo pipefail
 
 project_dir="${0:A:h:h}"
+if (( $# > 1 )); then
+  print -u2 'Usage: test-app-lifecycle.sh [filter | --with-external-fake | --external-fake-only]'
+  exit 2
+fi
 temporary_dir="$(mktemp -d)"
 trap 'rm -rf "$temporary_dir"' EXIT
 
@@ -46,4 +50,17 @@ swiftc -swift-version 6 -D DEBUG -parse-as-library \
   "$project_dir/Sources/CodexQuotaApp/EyeRestReminderPresenter.swift" \
   "$project_dir/Tests/CodexQuotaAppTests/LifecycleTests.swift" \
   -o "$temporary_dir/lifecycle-tests"
-CODEX_QUOTA_DISABLE_FANS=1 "$temporary_dir/lifecycle-tests" "$@"
+export CODEX_QUOTA_DISABLE_FANS=1
+case "${1:-}" in
+  --with-external-fake|--external-fake-only)
+    if [[ "$1" == --with-external-fake ]]; then
+      # Keep the regular suite and the external server in separate processes.
+      unset CODEX_QUOTA_EXTERNAL_FAKE CODEX_QUOTA_FAKE_AUDIT
+      "$temporary_dir/lifecycle-tests"
+    fi
+    CODEX_QUOTA_EXTERNAL_FAKE="$project_dir/Tests/FakeAppServer/fake_app_server.py" \
+    CODEX_QUOTA_FAKE_AUDIT="$temporary_dir/methods.txt" \
+      "$temporary_dir/lifecycle-tests" "external fake"
+    ;;
+  *) "$temporary_dir/lifecycle-tests" "$@" ;;
+esac

@@ -272,6 +272,7 @@ func runFanTests() async throws {
     await retryTransport.configure(auto: true)
     await retry.restoreSystem(); await retry.waitForCommands()
     try fanExpect(await retry.snapshot().mode == .restoring, "a failed AUTO reply is not success")
+    try fanExpect(await retryTransport.disconnects == 1, "failed AUTO disconnects the lease holder before retry")
     retryClock.advance(3)
     await retry.refresh(); await retry.waitForCommands()
     try fanExpect(await retry.snapshot().mode == .system, "failed AUTO retries and verifies hardware readback")
