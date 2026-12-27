@@ -5,8 +5,21 @@ public enum UsageSource: String, Codable, Sendable {
     case codex
 }
 
+public enum OpenAIServiceTier: String, Codable, Sendable {
+    case standard, fast, ultrafast, unknown
+
+    public init(recorded value: String?) {
+        switch value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "default", "standard": self = .standard
+        case "priority", "fast": self = .fast
+        case "ultrafast": self = .ultrafast
+        default: self = .unknown
+        }
+    }
+}
+
 /// One billed model request read from a local Claude Code transcript or Codex rollout.
-public struct UsageEvent: Equatable, Sendable {
+public struct UsageEvent: Codable, Equatable, Sendable {
     public var source: UsageSource
     /// Identifies the request across files (transcripts repeat entries; forked sessions copy history).
     public var key: String
@@ -15,16 +28,24 @@ public struct UsageEvent: Equatable, Sendable {
     /// Input billed at the full rate: neither read from nor written to the prompt cache.
     public var uncachedInput: Int64 = 0
     public var cacheRead: Int64 = 0
-    /// Claude: 5-minute cache writes. Codex: cache writes.
+    /// Claude: 5-minute writes. Codex: 30-minute writes when TTL is recorded.
     public var cacheWrite: Int64 = 0
-    /// Claude: 1-hour cache writes.
+    /// Claude: 1-hour writes. Codex: 12-hour writes when TTL is recorded.
     public var cacheWriteLong: Int64 = 0
     public var output: Int64 = 0
     public var webSearchRequests = 0
     public var isFastMode = false
     public var isUSInference = false
+    /// Response tier when available; otherwise settings recorded before this turn.
+    public var serviceTier: String?
+    public var serviceTierFromSettings = false
+    /// Explicit user preference used when the log has no identifiable tier.
+    public var serviceTierFromUserRule = false
     /// Whole prompt size, which decides OpenAI's long-context tier.
     public var promptTokens: Int64 = 0
+    /// Cache writes without TTL retain tokens but cannot be priced as a known write duration.
+    public var cacheWriteTTLUnknown = false
+    public var aggregatePricingUnknown = false
 
     public var totalTokens: Int64 {
         uncachedInput + cacheRead + cacheWrite + cacheWriteLong + output
@@ -38,6 +59,47 @@ public struct UsageEvent: Equatable, Sendable {
     }
 }
 
+/// Already counted in the containing subtotal. Retain the distinction between a verified
+/// free safety check, a row with no requests, and an amount whose price is missing.
+public struct FreeReviewUsage: Codable, Equatable, Sendable {
+    public var requests: Int
+    public var totalTokens: Int64
+}
+
+public struct UsageSubtotal: Codable, Equatable, Sendable {
+    public var requests: Int
+    public var totalTokens: Int64
+    public var usd: Double
+    public var unpricedTokens: Int64
+    public var assumedRequests: Int
+    public var freeAutoReviews: FreeReviewUsage?
+
+    public init(requests: Int = 0, totalTokens: Int64 = 0, usd: Double = 0,
+                unpricedTokens: Int64 = 0, assumedRequests: Int = 0) {
+        self.requests = requests
+        self.totalTokens = totalTokens
+        self.usd = usd
+        self.unpricedTokens = unpricedTokens
+        self.assumedRequests = assumedRequests
+    }
+
+    public static func + (lhs: Self, rhs: Self) -> Self {
+        var sum = lhs
+        sum.requests += rhs.requests
+        sum.totalTokens += rhs.totalTokens
+        sum.usd += rhs.usd
+        sum.unpricedTokens += rhs.unpricedTokens
+        sum.assumedRequests += rhs.assumedRequests
+        if let review = rhs.freeAutoReviews {
+            sum.freeAutoReviews = FreeReviewUsage(requests: (lhs.freeAutoReviews?.requests ?? 0) + review.requests,
+                                                  totalTokens: (lhs.freeAutoReviews?.totalTokens ?? 0) + review.totalTokens)
+        }
+        return sum
+    }
+}
+
+public typealias ServiceTierTally = UsageSubtotal
+
 public struct TokenTally: Codable, Equatable, Sendable {
     public var requests = 0
     public var uncachedInputTokens: Int64 = 0
@@ -48,6 +110,39 @@ public struct TokenTally: Codable, Equatable, Sendable {
     public var usd: Double = 0
     /// Tokens from models without a known price.
     public var unpricedTokens: Int64 = 0
+    public var standardRequests = 0
+    public var fastRequests = 0
+    public var ultrafastRequests = 0
+    public var unknownTierRequests = 0
+    /// Requests valued at the selected tier; delivery/fallback wasn't recorded.
+    public var selectedTierRequests = 0
+    public var assumedTierRequests = 0
+    /// Token counts and API estimates by recorded tier. Missing tiers stay in the unknown row.
+    public var serviceTiers: [String: ServiceTierTally] = [:]
+    public static let unattributedModelID = "unattributed"
+    // Older snapshots have only a grand total. Keep that contribution visible if they are merged or updated.
+    private var models: [String: UsageSubtotal]?
+
+    public var modelBreakdown: [String: UsageSubtotal] {
+        if let models { return models }
+        guard requests > 0 || totalTokens > 0 else { return [:] }
+        return [Self.unattributedModelID: UsageSubtotal(requests: requests, totalTokens: totalTokens, usd: usd,
+            unpricedTokens: unpricedTokens, assumedRequests: assumedTierRequests)]
+    }
+
+    public func tier(_ tier: OpenAIServiceTier) -> ServiceTierTally {
+        serviceTiers[tier.rawValue] ?? ServiceTierTally()
+    }
+
+    public var freeAutoReviews: FreeReviewUsage? {
+        models?[ModelPriceBook.autoReviewModelID]?.freeAutoReviews
+    }
+
+    public var hasIncompletePrice: Bool {
+        unpricedTokens > 0 || unknownTierRequests > assumedTierRequests + (tier(.unknown).freeAutoReviews?.requests ?? 0)
+    }
+    public var isPriceEstimate: Bool { unknownTierRequests > 0 || selectedTierRequests > 0 }
+    public var priceCoverage: Double? { totalTokens > 0 ? Double(totalTokens - unpricedTokens) / Double(totalTokens) : nil }
 
     public init() {}
 
@@ -67,12 +162,41 @@ public struct TokenTally: Codable, Equatable, Sendable {
     }
 
     public mutating func add(_ event: UsageEvent) {
+        add(event, valuedAt: ModelPriceBook.cost(of: event))
+    }
+
+    mutating func add(_ event: UsageEvent, valuedAt price: Double?, freeReview: Bool = false) {
+        if models == nil { models = modelBreakdown }
         requests += 1
+        let mode: OpenAIServiceTier
+        if event.source == .codex {
+            mode = event.serviceTierFromUserRule ? .unknown : OpenAIServiceTier(recorded: event.serviceTier)
+            if event.serviceTierFromUserRule { assumedTierRequests += 1 }
+            if event.serviceTierFromSettings { selectedTierRequests += 1 }
+        } else {
+            mode = event.isFastMode ? .fast : .standard
+        }
+        switch mode {
+        case .standard: standardRequests += 1
+        case .fast: fastRequests += 1
+        case .ultrafast: ultrafastRequests += 1
+        case .unknown: unknownTierRequests += 1
+        }
+        var subtotal = UsageSubtotal(requests: 1, totalTokens: event.totalTokens, usd: price ?? 0,
+            unpricedTokens: price == nil ? event.totalTokens : 0, assumedRequests: event.serviceTierFromUserRule ? 1 : 0)
+        if freeReview && price == 0 {
+            subtotal.freeAutoReviews = FreeReviewUsage(requests: 1, totalTokens: event.totalTokens)
+        }
+        serviceTiers[mode.rawValue] = (serviceTiers[mode.rawValue] ?? ServiceTierTally()) + subtotal
+        let model = event.source == .codex ? ModelPriceBook.openAIModelID(for: event.model) : event.model
+        let id = model.isEmpty ? Self.unattributedModelID : model
+        let modelSubtotal = (models?[id] ?? UsageSubtotal()) + subtotal
+        models?[id] = modelSubtotal
         uncachedInputTokens += event.uncachedInput
         cacheReadTokens += event.cacheRead
         cacheWriteTokens += event.cacheWrite + event.cacheWriteLong
         outputTokens += event.output
-        if let usd = ModelPriceBook.cost(of: event) {
+        if let usd = price {
             self.usd += usd
         } else {
             unpricedTokens += event.totalTokens
@@ -88,6 +212,18 @@ public struct TokenTally: Codable, Equatable, Sendable {
         sum.outputTokens += rhs.outputTokens
         sum.usd += rhs.usd
         sum.unpricedTokens += rhs.unpricedTokens
+        sum.standardRequests += rhs.standardRequests
+        sum.fastRequests += rhs.fastRequests
+        sum.ultrafastRequests += rhs.ultrafastRequests
+        sum.unknownTierRequests += rhs.unknownTierRequests
+        sum.selectedTierRequests += rhs.selectedTierRequests
+        sum.assumedTierRequests += rhs.assumedTierRequests
+        for (tier, tally) in rhs.serviceTiers {
+            sum.serviceTiers[tier] = (sum.serviceTiers[tier] ?? ServiceTierTally()) + tally
+        }
+        if lhs.models != nil || rhs.models != nil {
+            sum.models = lhs.modelBreakdown.merging(rhs.modelBreakdown, uniquingKeysWith: +)
+        }
         return sum
     }
 }
@@ -98,12 +234,23 @@ public struct DailyTokenUsage: Codable, Equatable, Sendable {
     public var claude: TokenTally
     public var codex: TokenTally
     public var scannedAt: Date
+    public var unreadablePaths: [String]
+    public var health: ScanHealth
+    public var pricing: PricingProvenance
+    /// Public source checks and the price snapshots relevant to this Beijing day.
+    public var pricingChecks: [String: PricingSchedule.Check]?
+    public var pricingRevisions: [PricingSchedule.Revision]?
+    public var billing: DailyBilling?
 
-    public init(day: String, claude: TokenTally = TokenTally(), codex: TokenTally = TokenTally(), scannedAt: Date) {
+    public init(day: String, claude: TokenTally = TokenTally(), codex: TokenTally = TokenTally(), scannedAt: Date,
+                unreadablePaths: [String] = [], health: ScanHealth = ScanHealth()) {
         self.day = day
         self.claude = claude
         self.codex = codex
         self.scannedAt = scannedAt
+        self.unreadablePaths = unreadablePaths
+        self.health = health
+        self.pricing = ModelPriceBook.provenance
     }
 
     public var combined: TokenTally { claude + codex }
@@ -126,6 +273,7 @@ enum Needle {
     static let turnContext = Data(#""turn_context""#.utf8)
     static let sessionMeta = Data(#""session_meta""#.utf8)
     static let tokenCount = Data(#""token_count""#.utf8)
+    static let threadSettingsApplied = Data(#""thread_settings_applied""#.utf8)
 }
 
 extension Data {
@@ -180,230 +328,5 @@ public enum ClaudeTranscriptParser {
         event.isFastMode = usage["speed"] as? String == "fast"
         event.isUSInference = usage["inference_geo"] as? String == "us"
         return event.totalTokens > 0 || event.webSearchRequests > 0 ? event : nil
-    }
-}
-
-/// Codex rollout lines (`~/.codex/sessions/**/rollout-*.jsonl`). Stateful per file: the model comes from the
-/// latest `turn_context`. Current Codex writes one `token_usage_record` per API response; older rollouts only
-/// have cumulative `token_count` events, used as a fallback for files without records.
-public struct CodexRolloutParser: Sendable {
-    public private(set) var model: String?
-    private var sessionID: String?
-    private var hasUsageRecords = false
-
-    public init() {}
-
-    public mutating func event(fromLine line: Data) -> UsageEvent? {
-        if line.contains(Needle.tokenUsageRecord) {
-            guard
-                let object = jsonObject(line), object["type"] as? String == "token_usage_record",
-                let payload = object["payload"] as? [String: Any],
-                let usage = payload["usage"] as? [String: Any],
-                let timestamp = timestamp(of: object)
-            else { return nil }
-            hasUsageRecords = true
-            let key = payload["response_id"] as? String
-                ?? "\(payload["turn_id"] as? String ?? sessionID ?? "")@\(object["timestamp"] as? String ?? "")"
-            return makeEvent(key: "resp|\(key)", timestamp: timestamp, usage: usage)
-        }
-        if line.contains(Needle.turnContext) {
-            if let object = jsonObject(line), object["type"] as? String == "turn_context",
-               let payload = object["payload"] as? [String: Any], let model = payload["model"] as? String {
-                self.model = model
-            }
-            return nil
-        }
-        if line.contains(Needle.sessionMeta) {
-            if let object = jsonObject(line), object["type"] as? String == "session_meta",
-               let payload = object["payload"] as? [String: Any] {
-                sessionID = payload["id"] as? String ?? payload["session_id"] as? String ?? sessionID
-            }
-            return nil
-        }
-        if !hasUsageRecords, line.contains(Needle.tokenCount) {
-            guard
-                let object = jsonObject(line), object["type"] as? String == "event_msg",
-                let payload = object["payload"] as? [String: Any], payload["type"] as? String == "token_count",
-                let info = payload["info"] as? [String: Any],
-                let last = info["last_token_usage"] as? [String: Any],
-                let total = info["total_token_usage"] as? [String: Any],
-                let timestamp = timestamp(of: object)
-            else { return nil }
-            // The running total identifies the response: repeated token_count events carry the same total.
-            let key = "total|\(sessionID ?? "")|\(total.tokens("total_tokens"))"
-            return makeEvent(key: key, timestamp: timestamp, usage: last)
-        }
-        return nil
-    }
-
-    private func makeEvent(key: String, timestamp: Date, usage: [String: Any]) -> UsageEvent? {
-        let input = usage.tokens("input_tokens")
-        let cached = usage.tokens("cached_input_tokens")
-        let writes = usage.tokens("cache_write_input_tokens")
-        var event = UsageEvent(source: .codex, key: key, timestamp: timestamp, model: model ?? "")
-        event.cacheRead = cached
-        event.cacheWrite = writes
-        event.uncachedInput = max(0, input - cached - writes)
-        // Reasoning tokens are part of output_tokens (total_tokens == input + output).
-        event.output = usage.tokens("output_tokens")
-        event.promptTokens = input
-        return event.totalTokens > 0 ? event : nil
-    }
-
-    private func jsonObject(_ line: Data) -> [String: Any]? {
-        try? JSONSerialization.jsonObject(with: line) as? [String: Any]
-    }
-
-    private func timestamp(of object: [String: Any]) -> Date? {
-        (object["timestamp"] as? String).flatMap(UsageTimestamp.parse)
-    }
-}
-
-/// Totals today's usage from local logs, reading each file incrementally: a file is read from the start once,
-/// then only its new complete lines. Only files modified today are opened. Not thread-safe; own it from one
-/// actor or queue.
-public final class TokenUsageScanner {
-    public struct Root: Sendable {
-        public let source: UsageSource
-        public let directory: URL
-        /// Only files whose path contains this component are read (e.g. Cowork's nested `.claude/projects`).
-        public let requiredPathComponent: String?
-
-        public init(source: UsageSource, directory: URL, requiredPathComponent: String? = nil) {
-            self.source = source
-            self.directory = directory
-            self.requiredPathComponent = requiredPathComponent
-        }
-    }
-
-    public static func defaultRoots(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [Root] {
-        [
-            Root(source: .claude, directory: home.appendingPathComponent(".claude/projects")),
-            Root(source: .claude, directory: home.appendingPathComponent(".config/claude/projects")),
-            Root(
-                source: .claude,
-                directory: home.appendingPathComponent("Library/Application Support/Claude/local-agent-mode-sessions"),
-                requiredPathComponent: "/.claude/projects/"
-            ),
-            Root(source: .codex, directory: home.appendingPathComponent(".codex/sessions")),
-            Root(source: .codex, directory: home.appendingPathComponent(".codex/archived_sessions"))
-        ]
-    }
-
-    private struct Cursor {
-        var offset: UInt64 = 0
-        var codex = CodexRolloutParser()
-    }
-
-    private let roots: [Root]
-    private let readChunkSize: Int
-    private var day: String?
-    private var dayInterval = DateInterval()
-    private var cursors: [String: Cursor] = [:]
-    private var seenKeys: Set<String> = []
-    private var claude = TokenTally()
-    private var codex = TokenTally()
-
-    public init(roots: [Root] = TokenUsageScanner.defaultRoots(), readChunkSize: Int = 4 << 20) {
-        self.roots = roots
-        self.readChunkSize = readChunkSize
-    }
-
-    public func scan(now: Date = Date()) -> DailyTokenUsage {
-        let today = TokenFormatting.beijingDay(for: now)
-        if today != day {
-            // New day: start over so yesterday's totals and cursors don't leak in.
-            day = today
-            dayInterval = TokenFormatting.beijingDayInterval(containing: now)
-            cursors.removeAll()
-            seenKeys.removeAll()
-            claude = TokenTally()
-            codex = TokenTally()
-        }
-
-        for root in roots {
-            for (path, size) in modifiedFiles(in: root) {
-                read(path: path, size: size, source: root.source)
-            }
-        }
-        return DailyTokenUsage(day: today, claude: claude, codex: codex, scannedAt: now)
-    }
-
-    private func modifiedFiles(in root: Root) -> [(String, UInt64)] {
-        let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
-        guard let enumerator = FileManager.default.enumerator(
-            at: root.directory,
-            includingPropertiesForKeys: keys,
-            options: [.skipsPackageDescendants]
-        ) else { return [] }
-
-        var files: [(String, UInt64)] = []
-        for case let url as URL in enumerator where url.pathExtension == "jsonl" {
-            let path = url.path
-            if let required = root.requiredPathComponent, !path.contains(required) { continue }
-            guard
-                let values = try? url.resourceValues(forKeys: Set(keys)),
-                values.isRegularFile == true,
-                let modified = values.contentModificationDate,
-                modified >= dayInterval.start,
-                let size = values.fileSize
-            else { continue }
-            files.append((path, UInt64(size)))
-        }
-        return files
-    }
-
-    private func read(path: String, size: UInt64, source: UsageSource) {
-        var cursor = cursors[path] ?? Cursor()
-        if size < cursor.offset {
-            // Truncated or replaced: reread; already-counted requests are skipped by key.
-            cursor = Cursor()
-        }
-        guard size > cursor.offset, let file = FileHandle(forReadingAtPath: path) else {
-            cursors[path] = cursor
-            return
-        }
-        defer { try? file.close() }
-
-        do {
-            try file.seek(toOffset: cursor.offset)
-            var pending = Data()
-            while let chunk = try file.read(upToCount: readChunkSize), !chunk.isEmpty {
-                pending.append(chunk)
-                var lineStart = pending.startIndex
-                while let newline = pending[lineStart...].firstIndex(of: 0x0A) {
-                    consume(line: pending[lineStart..<newline], source: source, cursor: &cursor)
-                    lineStart = pending.index(after: newline)
-                }
-                cursor.offset += UInt64(lineStart - pending.startIndex)
-                // Keep the unfinished last line; it's read again once it ends with a newline.
-                pending = Data(pending[lineStart...])
-            }
-        } catch {
-            // Keep whatever was read; the next scan resumes from the cursor.
-        }
-        cursors[path] = cursor
-    }
-
-    private func consume(line: Data, source: UsageSource, cursor: inout Cursor) {
-        guard !line.isEmpty else { return }
-        let event: UsageEvent?
-        switch source {
-        case .claude:
-            event = ClaudeTranscriptParser.event(fromLine: line)
-        case .codex:
-            // Every line goes through the parser so it tracks the current model, even before today.
-            event = cursor.codex.event(fromLine: line)
-        }
-        guard
-            let event,
-            dayInterval.contains(event.timestamp), event.timestamp < dayInterval.end,
-            seenKeys.insert("\(source.rawValue)|\(event.key)").inserted
-        else { return }
-
-        switch source {
-        case .claude: claude.add(event)
-        case .codex: codex.add(event)
-        }
     }
 }

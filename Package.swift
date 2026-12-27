@@ -10,6 +10,7 @@ let package = Package(
     ],
     products: [
         .library(name: "CodexQuotaCore", targets: ["CodexQuotaCore"]),
+        .library(name: "CodexQuotaFans", targets: ["CodexQuotaFans"]),
         .executable(name: "CodexQuotaApp", targets: ["CodexQuotaApp"]),
         .executable(name: "CodexQuotaTests", targets: ["CodexQuotaTests"])
     ],
@@ -17,13 +18,14 @@ let package = Package(
         .target(
             name: "CodexQuotaCore"
         ),
+        .target(name: "CodexQuotaFans"),
         .executableTarget(
             name: "CodexQuotaApp",
-            dependencies: ["CodexQuotaCore"]
+            dependencies: ["CodexQuotaCore", "CodexQuotaFans"]
         ),
         .executableTarget(
             name: "CodexQuotaTests",
-            dependencies: ["CodexQuotaCore"],
+            dependencies: ["CodexQuotaCore", "CodexQuotaFans"],
             path: "Tests/CodexQuotaTests"
         )
     ],

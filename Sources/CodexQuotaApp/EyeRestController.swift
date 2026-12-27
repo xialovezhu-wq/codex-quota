@@ -17,6 +17,15 @@ enum EyeRestAwayReason: Hashable {
     case systemSleep
 }
 
+/// Stored only on phase changes. A delayed prompt retains all twenty seconds.
+private struct EyeCheckpoint: Codable {
+    let phase: EyeRestPhase
+    let remaining: Double
+    let prompts: Int
+    let savedAt: Double
+    let pausedFrom: EyeRestPhase?
+}
+
 @MainActor
 final class EyeRestController {
     var onChange: ((EyeRestPresentation) -> Void)?
@@ -31,6 +40,33 @@ final class EyeRestController {
     private var awayReasons: Set<EyeRestAwayReason> = []
     private var screenAwayStartedAt: TimeInterval?
     private var wasRunningBeforeAway = false
+    private(set) var ticket = UUID().uuidString
+    private var finishedAt: Double?
+    var returnSeconds: Int {
+        guard let finishedAt, schedule.session.phase == .focusing else { return 0 }
+        let age = clock.now() - finishedAt
+        return (0..<14).contains(age) ? Int(ceil(14 - age)) : 0
+    }
+    func checkpoint() -> Data? {
+        let s = schedule.session
+        guard s.phase != .idle, awayReasons.isEmpty else { return nil }
+        let record = EyeCheckpoint(phase: s.phase, remaining: schedule.remaining(at: clock.now()),
+            prompts: s.promptCount, savedAt: Date().timeIntervalSince1970, pausedFrom: s.resumePhase)
+        return try? JSONEncoder().encode(record)
+    }
+    func restore(_ data: Data, at date: Date = Date()) -> Bool {
+        guard let record = try? JSONDecoder().decode(EyeCheckpoint.self, from: data),
+              record.remaining.isFinite, record.remaining >= 0 else { return false }
+        let age = date.timeIntervalSince1970 - record.savedAt
+        let counting = record.phase == .focusing || record.phase == .resting
+        // Don't replay old countdowns or sound old completions after a long absence.
+        if counting && !(-2..<20).contains(age) { return false }
+        let left = max(0, record.remaining - (counting ? max(0, age) : 0))
+        guard schedule.restore(record.phase, remaining: left, prompts: record.prompts,
+                               at: clock.now(), pausedFrom: record.pausedFrom) else { return false }
+        publish()
+        return true
+    }
 
     init(
         settings: EyeRestSettings = EyeRestSettings(),
@@ -69,6 +105,7 @@ final class EyeRestController {
                 try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled, let self else { return }
                 let transition = self.schedule.advance(at: self.clock.now())
+                if transition == .restFinished { self.finishedAt = self.clock.now() }
                 self.publish()
                 if transition == .restPromptShown {
                     self.onAutomaticRestPrompt?()
@@ -156,6 +193,13 @@ final class EyeRestController {
         updateTicker()
         let value = presentation
         guard value != lastPublished else { return }
+        let old = lastPublished?.phase
+        if old != value.phase {
+            if value.phase == .awaiting || (value.phase == .resting && old != .awaiting && old != .paused) {
+                ticket = UUID().uuidString
+            }
+            if !(old == .resting && value.phase == .focusing) { finishedAt = nil }
+        }
         lastPublished = value
         onChange?(value)
     }

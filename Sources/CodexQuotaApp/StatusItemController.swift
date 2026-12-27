@@ -3,30 +3,42 @@ import AppKit
 /// Menu bar icon: the one control that still works while the overlay is locked (click-through).
 /// Clicking it opens the same menu as the overlay's right-click menu, with unlock first.
 @MainActor
-final class StatusItemController: NSObject, NSMenuDelegate {
-    private let state: QuotaAppState
+final class StatusItemController: NSObject {
     private let statusItem: NSStatusItem
-    private let menu = NSMenu()
+    private let menuController: QuotaMenuController
+    private var locked = false
+    private var priceWarning: String?
 
     init(state: QuotaAppState) {
-        self.state = state
+        menuController = QuotaMenuController(state: state, placement: .menuBar)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
-        menu.delegate = self
-        menu.autoenablesItems = false
-        statusItem.menu = menu
+        statusItem.menu = menuController.menu
+        priceWarning = state.priceSyncReport?.warning
         setLocked(state.isLocked)
     }
 
     func setLocked(_ locked: Bool) {
-        guard let button = statusItem.button else { return }
-        button.image = locked ? Self.lockedIcon : Self.quotaIcon
-        button.toolTip = locked ? "Codex 余量（已锁定，点击解锁）" : "Codex 余量"
-        button.setAccessibilityLabel(locked ? "Codex 余量，悬浮窗已锁定" : "Codex 余量")
+        self.locked = locked
+        updateButton()
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        QuotaMenu.populate(menu, with: QuotaMenu.items(for: state, placement: .menuBar))
+    func setPriceWarning(_ message: String?) {
+        priceWarning = message
+        updateButton()
+    }
+
+    private func updateButton() {
+        guard let button = statusItem.button else { return }
+        if let priceWarning {
+            button.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Price sync failed") ?? Self.quotaIcon
+            button.toolTip = "Codex Quota · \(priceWarning)"
+            button.setAccessibilityLabel("Codex Quota, price sync failed" + (locked ? ", panel locked" : ""))
+            return
+        }
+        button.image = locked ? Self.lockedIcon : Self.quotaIcon
+        button.toolTip = locked ? "Codex Quota (locked, click to unlock)" : "Codex Quota"
+        button.setAccessibilityLabel(locked ? "Codex Quota, panel locked" : "Codex Quota")
     }
 
     /// A small remaining-quota bar, echoing the app icon; template so it follows the menu bar's color.
@@ -45,7 +57,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     static let lockedIcon: NSImage = {
         let configuration = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-        let image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "已锁定")?
+        let image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "Locked")?
             .withSymbolConfiguration(configuration) ?? quotaIcon
         image.isTemplate = true
         return image

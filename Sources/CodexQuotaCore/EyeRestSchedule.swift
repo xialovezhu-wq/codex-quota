@@ -51,6 +51,7 @@ public struct EyeRestSettings: Codable, Equatable, Sendable {
 public enum EyeRestPhase: String, Codable, Equatable, Sendable {
     case idle
     case focusing
+    case awaiting
     case paused
     case resting
 }
@@ -170,6 +171,8 @@ public struct EyeRestSchedule: Equatable, Sendable {
         switch session.phase {
         case .idle:
             return start(at: time)
+        case .awaiting:
+            return startImmediateRest(at: time)
         case .focusing, .resting:
             return pause(at: time)
         case .paused:
@@ -188,15 +191,31 @@ public struct EyeRestSchedule: Equatable, Sendable {
     /// Starts a complete rest interval immediately.
     @discardableResult
     public mutating func startImmediateRest(at time: TimeInterval) -> EyeRestTransition {
+        guard session.phase != .resting else { return .none }
+        let alreadyPrompted = session.phase == .awaiting
         let now = Self.safeTime(time)
         session.phase = .resting
         session.deadline = Self.addingDuration(settings.restDuration, to: now)
         session.pausedRemaining = nil
         session.resumePhase = nil
-        session.promptCount = session.promptCount == Int.max
-            ? Int.max
-            : session.promptCount + 1
+        if !alreadyPrompted && session.promptCount < Int.max { session.promptCount += 1 }
         return .restPromptShown
+    }
+
+    /// Only resume a known, enabled session. The previous process can hand
+    /// over a countdown without requiring a new 20-minute interval.
+    public mutating func restore(_ phase: EyeRestPhase, remaining: TimeInterval,
+                                 prompts: Int, at time: TimeInterval, pausedFrom: EyeRestPhase? = nil) -> Bool {
+        guard session.phase == .idle, phase != .idle, remaining.isFinite, remaining >= 0, prompts >= 0 else { return false }
+        let origin = phase == .paused ? pausedFrom : phase
+        guard origin == .focusing || origin == .resting || phase == .awaiting,
+              remaining <= (origin == .focusing ? settings.focusDuration : settings.restDuration) else { return false }
+        let counting = phase == .focusing || phase == .resting
+        session = EyeRestSession(phase: phase,
+            deadline: counting ? Self.addingDuration(remaining, to: Self.safeTime(time)) : nil,
+            pausedRemaining: phase == .paused ? remaining : nil,
+            resumePhase: phase == .paused ? origin : nil, promptCount: prompts)
+        return true
     }
 
     /// Starts a complete focus interval immediately, preserving prompt history.
@@ -224,8 +243,9 @@ public struct EyeRestSchedule: Equatable, Sendable {
 
         switch session.phase {
         case .focusing:
-            session.phase = .resting
-            session.deadline = Self.addingDuration(settings.restDuration, to: now)
+            // There is no rest deadline until the user explicitly starts.
+            session.phase = .awaiting
+            session.deadline = nil
             session.pausedRemaining = nil
             session.resumePhase = nil
             session.promptCount = session.promptCount == Int.max
@@ -240,7 +260,7 @@ public struct EyeRestSchedule: Equatable, Sendable {
             session.resumePhase = nil
             return .restFinished
 
-        case .idle, .paused:
+        case .idle, .paused, .awaiting:
             return .none
         }
     }
@@ -250,6 +270,8 @@ public struct EyeRestSchedule: Equatable, Sendable {
         switch session.phase {
         case .idle:
             return 0
+        case .awaiting:
+            return settings.restDuration
         case .paused:
             return max(0, session.pausedRemaining ?? 0)
         case .focusing, .resting:
