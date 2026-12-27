@@ -34,6 +34,28 @@ private final class FixtureClock: EyeRestClock, @unchecked Sendable {
 }
 
 @MainActor
+private func stderrClosureKeepsStdoutLive() async throws {
+    let fake = try FakeServer(respond: true)
+    defer { try? FileManager.default.removeItem(at: fake.directory) }
+    try Data().write(to: fake.log.appendingPathExtension("close-stderr"))
+    let provider = CodexAppServerProvider(executableURL: fake.executable, restartDelays: [1])
+    defer { provider.stop() }
+    var snapshots = 0
+    var offline = false
+    provider.onEvent = { event in
+        if case .snapshot = event { snapshots += 1 }
+        if case .state(.offline) = event { offline = true }
+    }
+    provider.start()
+    try await eventually({ snapshots == 1 }, "stdout must stay live after stderr closes")
+    try expect(fake.lines.contains("stderr:null"), "discarded diagnostics must go directly to the null device")
+    provider.refresh()
+    try await eventually({ snapshots == 2 }, "refresh must still receive its reply")
+    try expect(fake.lines.filter { $0 == "account/rateLimits/read" }.count == 2, "expected one initial read and one refresh")
+    try expect(!offline && fake.launches == 1, "stderr closure must not disconnect or restart the server")
+}
+
+@MainActor
 func idleAndPausedDoNotPollOrPublish() async throws {
     let clock = FixtureClock()
     let controller = EyeRestController(clock: clock)
@@ -126,7 +148,7 @@ private struct FakeServer {
     let executable: URL
     let log: URL
 
-    init(respond: Bool, exitEarly: Bool = false, closeStderr: Bool = false) throws {
+    init(respond: Bool, exitEarly: Bool = false) throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         executable = directory.appendingPathComponent("fake-server.py")
@@ -143,7 +165,7 @@ private struct FakeServer {
                 handle.write(value + "\\n")
         record("pid:" + str(os.getpid()))
         if \(exitEarly ? "True" : "False"): sys.exit(0)
-        if \(closeStderr ? "True" : "False"):
+        if os.path.isfile(path + ".close-stderr"):
             if os.path.samestat(os.fstat(2), os.stat(os.devnull)):
                 record("stderr:null")
             os.write(2, b"discard this diagnostic")
@@ -226,25 +248,6 @@ private func eofDetachesReadersOnce() async throws {
     try expect(fake.launches == 1, "EOF must honor restart backoff")
 }
 
-@MainActor
-private func stderrClosureKeepsStdoutLive() async throws {
-    let fake = try FakeServer(respond: true, closeStderr: true)
-    let provider = CodexAppServerProvider(executableURL: fake.executable, restartDelays: [1])
-    defer { provider.stop(); try? FileManager.default.removeItem(at: fake.directory) }
-    var snapshots = 0
-    var offline = false
-    provider.onEvent = { event in
-        if case .snapshot = event { snapshots += 1 }
-        if case .state(.offline) = event { offline = true }
-    }
-    provider.start()
-    try await eventually({ snapshots == 1 }, "stdout must stay live after stderr closes")
-    try expect(fake.lines.contains("stderr:null"), "discarded diagnostics must go directly to the null device")
-    provider.refresh()
-    try await eventually({ snapshots == 2 }, "refresh must still receive its reply")
-    try expect(!offline && fake.launches == 1, "stderr closure must not disconnect or restart the server")
-}
-
 @main
 private enum LifecycleTests {
     @MainActor static func main() async throws {
@@ -252,10 +255,10 @@ private enum LifecycleTests {
         for (name, test) in [
             ("idle/paused", idleAndPausedDoNotPollOrPublish),
             ("deduplication", unchangedFocusIsPublishedOnce),
+            ("stderr closure", stderrClosureKeepsStdoutLive),
             ("rest/lock/wake", restBoundariesAndScreenAwayRemainCorrect),
             ("initialization lifecycle", initializationTimeoutAndCancellation),
             ("EOF cleanup", eofDetachesReadersOnce),
-            ("stderr closure", stderrClosureKeepsStdoutLive),
         ] {
             if let filter = CommandLine.arguments.dropFirst().first, !name.contains(filter) { continue }
             do { try await test(); print("PASS: \(name)") }
