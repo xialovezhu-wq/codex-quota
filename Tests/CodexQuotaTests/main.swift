@@ -43,6 +43,17 @@ func runTests() throws {
     )
     try expect(resetLabel == "00:00 重置", "timezone reset formatting")
 
+    let midnight = Calendar.current.startOfDay(for: now)
+    let previous = midnight.addingTimeInterval(-1)
+    let sameDay = QuotaFormatting.resetLabel(for: midnight, now: midnight)
+    let otherDay = QuotaFormatting.resetLabel(for: midnight, now: previous)
+    try expect(otherDay.hasSuffix(sameDay) && otherDay != sameDay, "local midnight adds the weekday")
+    try expect(QuotaFormatting.resetLabel(for: midnight, now: midnight) == sameDay, "same-day pattern stays independent")
+    let shifted = QuotaFormatting.resetLabel(for: Date(timeIntervalSince1970: 0),
+                                             now: Date(timeIntervalSince1970: 60),
+                                             timeZone: TimeZone(secondsFromGMT: 19_800)!)
+    try expect(shifted == "05:30 重置", "explicit zone after default labels")
+
     let legacy = Data(#"{"result":{"rateLimits":{"primary":{"usedPercent":20,"windowDurationMins":10080,"resetsAt":1800604800}}}}"#.utf8)
     let legacySnapshot = try RateLimitDecoder.decodeResponse(legacy, now: now)
     try expect(legacySnapshot.limitingWindow?.remainingPercent == 80, "legacy fallback")

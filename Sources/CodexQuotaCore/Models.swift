@@ -89,6 +89,21 @@ public enum QuotaFormatting {
         return "\(minutes) 分钟"
     }
 
+    // Configure each formatter once. If the system zone changes, calls with
+    // the new zone take the uncached path instead of reusing the old snapshot.
+    private static let labelZone = TimeZone.current
+    private static let labelLocale = Locale(identifier: "zh_CN")
+    private static let sameDayLabel = labelFormatter(sameDay: true, locale: labelLocale, timeZone: labelZone)
+    private static let otherDayLabel = labelFormatter(sameDay: false, locale: labelLocale, timeZone: labelZone)
+
+    private static func labelFormatter(sameDay: Bool, locale: Locale, timeZone: TimeZone) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.timeZone = timeZone
+        formatter.dateFormat = sameDay ? "HH:mm' 重置'" : "EEE HH:mm' 重置'"
+        return formatter
+    }
+
     public static func resetLabel(
         for date: Date,
         now: Date = Date(),
@@ -98,10 +113,10 @@ public enum QuotaFormatting {
     ) -> String {
         var localCalendar = calendar
         localCalendar.timeZone = timeZone
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        formatter.timeZone = timeZone
-        formatter.dateFormat = localCalendar.isDate(date, inSameDayAs: now) ? "HH:mm' 重置'" : "EEE HH:mm' 重置'"
-        return formatter.string(from: date)
+        let sameDay = localCalendar.isDate(date, inSameDayAs: now)
+        if locale == labelLocale && timeZone == labelZone {
+            return (sameDay ? sameDayLabel : otherDayLabel).string(from: date)
+        }
+        return labelFormatter(sameDay: sameDay, locale: locale, timeZone: timeZone).string(from: date)
     }
 }
