@@ -152,6 +152,15 @@ public final class TokenUsageScanner {
     private let readChunkSize: Int
     private let assumedCodexTiers: [String: String]
     private var cursors: [String: Cursor] = [:]
+    /// One aggregate for this worker's current cursors. A full scan, removal or
+    /// non-memory read invalidates it, even if the new file has the same name.
+    private struct LiveInputs: Equatable {
+        let day: String
+        let health: ScanHealth
+        let evidence: BillingEvidenceSnapshot
+        let pricing: PricingSchedule
+    }
+    private var lastLive: (inputs: LiveInputs, usage: DailyTokenUsage)?
     private let cacheDirectory: URL?
     private let billingEvidence: LocalBillingEvidence?
     private var cacheLoads = 0
@@ -168,6 +177,7 @@ public final class TokenUsageScanner {
     }
 
     public func scan(now: Date = Date(), rebuild: Bool = false) -> DailyTokenUsage {
+        lastLive = nil
         let cold = cursors.isEmpty || rebuild
         bypassCache = rebuild
         cacheLoads = 0; cacheFailures = 0
@@ -295,18 +305,35 @@ public final class TokenUsageScanner {
                 if let response = row.response, responses.insert(response).inserted { includePeers(audit.byResponse[response]) }
             }
         }
-        cursors = cursors.filter { candidates[$0.key] != nil }
+        let completeRead = health.readFiles == candidates.count && failures.isEmpty
+        // Every successful read leaves a cursor. Extra cursors belong to paths
+        // that disappeared, including peers removed by a newer audit.
+        if !completeRead || cursors.count != candidates.count {
+            lastLive = nil
+            cursors = cursors.filter { candidates[$0.key] != nil }
+        }
         health.discoveredFiles = candidates.count
         health.cachedFilesLoaded = cacheLoads
         health.cacheWriteFailures = cacheFailures
-        var usage = snapshot(now: now, health: health, failures: failures)
+        let inputs = LiveInputs(day: day, health: health,
+                                evidence: billingEvidence?.snapshot(now: now) ?? BillingEvidenceSnapshot(), pricing: pricing)
+        var usage: DailyTokenUsage
+        if !Task.isCancelled, let lastLive, lastLive.inputs == inputs {
+            usage = lastLive.usage
+            usage.scannedAt = Date()
+        } else {
+            lastLive = nil
+            usage = snapshot(now: now, health: health, failures: failures, liveEvidence: inputs.evidence)
+            if completeRead && !Task.isCancelled { lastLive = (inputs, usage) }
+        }
         if usage.health.status == .complete && (audit?.usage.health.status != .complete || recent.day != day) {
             usage.health.status = .partial
         }
         return usage
     }
 
-    private func snapshot(now: Date, health inputHealth: ScanHealth, failures: Set<String>) -> DailyTokenUsage {
+    private func snapshot(now: Date, health inputHealth: ScanHealth, failures: Set<String>,
+                          liveEvidence: BillingEvidenceSnapshot? = nil) -> DailyTokenUsage {
         var health = inputHealth
         var ledger = CodexRequestLedger()
         var claudeEvents: [String: UsageEvent] = [:]
@@ -330,7 +357,7 @@ public final class TokenUsageScanner {
         health.ambiguousEvents = ledger.ambiguous
         let interval = TokenFormatting.beijingDayInterval(containing: now)
         var codex = TokenTally(), claude = TokenTally()
-        let evidence = billingEvidence?.snapshot(now: now) ?? BillingEvidenceSnapshot()
+        let evidence = liveEvidence ?? billingEvidence?.snapshot(now: now) ?? BillingEvidenceSnapshot()
         var bill = DailyBilling()
         bill.routerReadable = evidence.routerReadable
         bill.authLogReadable = evidence.authReadable
@@ -502,10 +529,12 @@ public final class TokenUsageScanner {
 
     private func read(_ path: String, root: Root, persist: Bool = true) throws {
         let pathSignature = try Signature(path: path)
-        var cursor = cursors[path] ?? loadCache(path, root: root) ?? Cursor()
+        let previous = cursors[path]
+        let sameRoot = previous?.scope == root.identityScope && previous?.source == root.source
+        if sameRoot, previous?.signature == pathSignature { return }
+        lastLive = nil
+        var cursor = (sameRoot ? previous : nil) ?? loadCache(path, root: root) ?? Cursor()
         if cursor.signature == pathSignature {
-            // Nanosecond ctime + inode/device + size/mtime prove no intervening filesystem mutation.
-            // Replacement/append below verifies the complete consumed prefix, including middle bytes.
             cursors[path] = cursor
             return
         }

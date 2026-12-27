@@ -119,10 +119,18 @@ func runOfficialPriceTests() throws {
     try history.ingest(Data("<p>\(free)</p>".utf8), source: .review, at: t2)
     try expect(history.includedValue(of: event("codex-auto-review","fast")) == 0
                && history.apiCost(of: event("codex-auto-review","fast")) == nil, "review policy never creates an API rate")
+    let live = TokenUsageScanner(roots: [])
+    live.pricing = history
+    let beforeCheck = live.scanLive(now: t2)
     let unchanged = history.revisions
     try history.ingest(Data(plan("2.5").utf8), source: .plan, at: t2.addingTimeInterval(1))
     try expect(history.revisions == unchanged && history.check(.plan)?.at == t2.addingTimeInterval(1),
                "an unchanged check advances freshness without price history growth")
+    live.pricing = history
+    let rechecked = live.scanLive(now: t2.addingTimeInterval(1))
+    try expect(rechecked.pricing == beforeCheck.pricing && rechecked.pricingChecks == history.checks
+               && rechecked.pricingChecks != beforeCheck.pricingChecks,
+               "the live snapshot publishes a later check even if prices and files did not change")
     let previous = history
     let broken: [(PriceSource,String)] = [
         (.api,"<html>Access denied</html>"), (.api,api(new:true).replacingOccurrences(of: "1M tokens", with: "1K tokens")),
