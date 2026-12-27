@@ -358,6 +358,51 @@ func runScannerTests() throws {
     try expect(usage.codex.requests == 1 && usage.codex.totalTokens == 1_010, "codex record counted with model from earlier line")
     try expect(approx(usage.codex.usd, usd((1_000, 0.1), (10, 0.5))), "codex luna priced")
 
+    do {
+        // Put one LF at the start of a chunk, then two adjacent LFs at the end.
+        let boundaryDir = root.appendingPathComponent("boundary")
+        try fm.createDirectory(at: boundaryDir, withIntermediateDirectories: true)
+        let boundaryFile = boundaryDir.appendingPathComponent("long.jsonl")
+        let chunkSize = 512
+        let first = claudeLine("long", today)
+        let padded = first + String(repeating: " ", count: 64 * chunkSize - first.utf8.count)
+        let middle = claudeLine("middle", today)
+        let blanks = String(repeating: "\n", count: chunkSize - 1 - middle.utf8.count)
+        let tail = claudeLine("tail", today) + String(repeating: " ", count: 8 * chunkSize)
+        try (padded + "\n" + middle + blanks + tail).write(to: boundaryFile, atomically: true, encoding: .utf8)
+        let boundary = TokenUsageScanner(roots: [.init(source: .claude, directory: boundaryDir)], readChunkSize: chunkSize)
+        try expect(boundary.scan(now: now).claude.requests == 2, "long line and following record counted, tail deferred")
+        try expect(boundary.scan(now: now).claude.requests == 2, "unchanged long tail stays deferred")
+        let finish = try FileHandle(forWritingTo: boundaryFile)
+        try finish.seekToEnd()
+        try finish.write(contentsOf: Data(("\n" + claudeLine("after", today) + "\n").utf8))
+        try finish.close()
+        try expect(boundary.scan(now: now).claude.requests == 4, "long tail completed and next record counted")
+
+        // Compare incremental reads against parsing complete records directly, independent of chunking.
+        let records = [
+            claudeLine("🌐", today, output: 11),
+            claudeLine("é", today, output: 23),
+            claudeLine("new", today, output: 47)
+        ]
+        let events = try records.map { line in
+            try ClaudeTranscriptParser.event(fromLine: Data(line.utf8)).unwrap("valid reference record")
+        }
+        let readers = [1, 7, 64, 511, 4096].map { size in
+            (size, TokenUsageScanner(roots: [.init(source: .claude, directory: boundaryDir)], readChunkSize: size))
+        }
+        var expected = TokenTally()
+        // CR alone leaves the second record incomplete. Finish it, then truncate to one new record.
+        let partial = records[0] + "\r\n\n" + records[1] + "\r"
+        for (index, contents) in [partial, partial + "\n", records[2] + "\n"].enumerated() {
+            try Data(contents.utf8).write(to: boundaryFile)
+            expected.add(events[index])
+            for (size, reader) in readers {
+                try expect(reader.scan(now: now).claude == expected, "incremental tally for \(size)-byte chunks at step \(index)")
+            }
+        }
+    }
+
     // Appends are picked up; an unfinished last line waits for its newline.
     let appender = try FileHandle(forWritingTo: claudeFile)
     try appender.seekToEnd()
