@@ -13,6 +13,11 @@ protocol QuotaProvider: AnyObject {
 enum ProviderEvent {
     case snapshot(QuotaSnapshot)
     case state(QuotaState)
+    case tokenActivity(AccountTokenUsage)
+    case usageState(UsageFetchState)
+    case identity(OfficialIdentityContext)
+    case identityInvalidated
+    case configurationHome(URL)
 }
 
 @MainActor
@@ -25,7 +30,22 @@ final class CodexAppServerProvider: QuotaProvider {
     private var errorPipe: Pipe?
     private var lineBuffer = JSONLineBuffer()
     private var nextRequestID = 2
-    private var pendingRateRequests: Set<Int> = []
+    private enum RequestKind { case account, quota, usage }
+    private struct PendingRequest {
+        let kind: RequestKind
+        let connection: Int
+        let auth: Int
+    }
+    private var pending: [Int: PendingRequest] = [:]
+    private var accountFingerprint: String?
+    private var identity: OfficialIdentityContext?
+    private var authGeneration = 0
+    private var usageUnsupported = false
+    private var accountUnsupported = false
+    private var usageFailures = 0
+    private var retryUsageAfter = Date.distantPast
+    private var configurationHome: URL
+    private let requestTimeout: Duration
     private var timeoutTasks: [Int: Task<Void, Never>] = [:]
     private var pollTask: Task<Void, Never>?
     private var restartTask: Task<Void, Never>?
@@ -33,7 +53,11 @@ final class CodexAppServerProvider: QuotaProvider {
     private var initializationTimeoutTask: Task<Void, Never>?
     private var backoff: BackoffSchedule
     private let executableOverride: URL?
+    private let credentialsURLOverride: URL?
+    private var credentialsURL: URL
+    private var credentialsRevision: CredentialsRevision?
     private let initializationTimeout: Duration
+    private let pollInterval: Duration
     private var generation = 0
     private var sourceVersion = "app-server-v2"
     private var stopped = true
@@ -42,11 +66,20 @@ final class CodexAppServerProvider: QuotaProvider {
 
     init(
         executableURL: URL? = nil,
+        credentialsURL: URL? = nil,
+        homeURL: URL? = nil,
+        requestTimeout: Duration = .seconds(15),
         initializationTimeout: Duration = .seconds(10),
+        pollInterval: Duration = .seconds(60),
         restartDelays: [TimeInterval] = [5, 15, 30, 60]
     ) {
         executableOverride = executableURL
+        credentialsURLOverride = credentialsURL
+        configurationHome = CodexConfiguration.home(explicit: homeURL)
+        self.credentialsURL = credentialsURL ?? configurationHome.appendingPathComponent("auth.json")
+        self.requestTimeout = requestTimeout
         self.initializationTimeout = initializationTimeout
+        self.pollInterval = pollInterval
         backoff = BackoffSchedule(delays: restartDelays)
     }
 
@@ -76,7 +109,8 @@ final class CodexAppServerProvider: QuotaProvider {
             }
             return
         }
-        requestRateLimits()
+        retryUsageAfter = .distantPast
+        requestAccount()
     }
 
     private func launch() {
@@ -84,18 +118,27 @@ final class CodexAppServerProvider: QuotaProvider {
         restartTask?.cancel()
         restartTask = nil
         terminateCurrentProcess()
+        invalidateIdentity()
+        usageUnsupported = false
+        accountUnsupported = false
+        retryUsageAfter = .distantPast
+        usageFailures = 0
         onEvent?(.state(.connecting))
 
         guard let executableURL = locateCodexExecutable() else {
             onEvent?(.state(.unsupported))
+            // App updates can temporarily remove the CLI. Rediscover it on each
+            // retry instead of permanently leaving the last quota in the UI.
+            scheduleRestart()
             return
         }
 
         generation += 1
         let activeGeneration = generation
         isInitialized = false
+        credentialsRevision = CredentialsRevision(at: credentialsURL)
         lineBuffer.reset()
-        pendingRateRequests.removeAll()
+        pending.removeAll()
         timeoutTasks.values.forEach { $0.cancel() }
         timeoutTasks.removeAll()
 
@@ -105,6 +148,12 @@ final class CodexAppServerProvider: QuotaProvider {
         let inputPipe = Pipe()
         process.executableURL = executableURL
         process.arguments = ["app-server", "--listen", "stdio://"]
+        var environment = ProcessInfo.processInfo.environment
+        environment["CODEX_HOME"] = configurationHome.path
+        process.environment = environment
+        identity = OfficialIdentityContext(configurationHome: configurationHome.path,
+            executablePath: executableURL.path, sourceVersion: sourceVersion,
+            connectionGeneration: activeGeneration, authGeneration: authGeneration)
         process.standardInput = inputPipe
         process.standardOutput = outputPipe
         process.standardError = errorPipe
@@ -165,12 +214,30 @@ final class CodexAppServerProvider: QuotaProvider {
         }
         #endif
 
+        var applications: [URL] = []
         if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex") {
-            candidates.append(appURL.appendingPathComponent("Contents/Resources/codex"))
+            applications.append(appURL)
         }
-        candidates.append(URL(fileURLWithPath: "/Applications/ChatGPT.app/Contents/Resources/codex"))
+        applications.append(URL(fileURLWithPath: "/Applications/Codex.app"))
+        applications.append(URL(fileURLWithPath: "/Applications/ChatGPT.app"))
+        candidates.append(contentsOf: applications.compactMap { Self.bundledExecutable(in: $0) })
 
         return candidates.first { fileManager.isExecutableFile(atPath: $0.path) }
+    }
+
+    static func bundledExecutable(in applicationURL: URL) -> URL? {
+        let resources = applicationURL.appendingPathComponent("Contents/Resources")
+        let cliContents = resources.appendingPathComponent("codex-cli/CodexCLI.app/Contents")
+        var candidates: [URL] = []
+        // Read current metadata on each retry: Bundle caches missing executables
+        // and can retain that result across an in-place application update.
+        if let data = try? Data(contentsOf: cliContents.appendingPathComponent("Info.plist")),
+           let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+           let name = info["CFBundleExecutable"] as? String, !name.isEmpty {
+            candidates.append(cliContents.appendingPathComponent("MacOS").appendingPathComponent(name))
+        }
+        candidates.append(resources.appendingPathComponent("codex"))
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
     private func consumeStdout(_ data: Data, generation activeGeneration: Int) {
@@ -197,14 +264,27 @@ final class CodexAppServerProvider: QuotaProvider {
                 scheduleRestart()
                 return
             }
-            if let initialize = try? JSONDecoder().decode(InitializeEnvelope.self, from: line),
-               let userAgent = initialize.result?.userAgent {
-                sourceVersion = sanitizedSourceVersion(userAgent)
+            if let initialize = try? JSONDecoder().decode(InitializeEnvelope.self, from: line) {
+                if let userAgent = initialize.result?.userAgent {
+                    sourceVersion = sanitizedSourceVersion(userAgent)
+                }
+                if credentialsURLOverride == nil,
+                   let home = initialize.result?.codexHome, !home.isEmpty {
+                    configurationHome = URL(fileURLWithPath: home).standardizedFileURL
+                    onEvent?(.configurationHome(configurationHome))
+                    let resolved = configurationHome.appendingPathComponent("auth.json")
+                    if resolved != credentialsURL {
+                        credentialsURL = resolved
+                        credentialsRevision = CredentialsRevision(at: resolved)
+                    }
+                }
             }
             do {
                 try write(RPCRequestFactory.initialized())
                 isInitialized = true
-                requestRateLimits()
+                identity?.sourceVersion = sourceVersion
+                identity?.configurationHome = configurationHome.path
+                requestAccount()
                 startPolling()
             } catch {
                 onEvent?(.state(.offline))
@@ -213,23 +293,64 @@ final class CodexAppServerProvider: QuotaProvider {
             return
         }
 
-        if let id = header.id, pendingRateRequests.contains(id) {
-            pendingRateRequests.remove(id)
+        if let id = header.id, let request = pending.removeValue(forKey: id) {
             timeoutTasks.removeValue(forKey: id)?.cancel()
+            guard request.connection == generation, request.auth == authGeneration else { return }
+            if request.kind == .account {
+                if let error = header.error {
+                    accountUnsupported = UsageFetchState.failure(code: error.code, message: error.message) == .methodUnsupported
+                    if UsageFetchState.failure(code: error.code, message: error.message) == .signedOut {
+                        signedOut(); return
+                    }
+                    invalidateIdentity()
+                    // Old servers can still expose the two read methods; identity remains unverified.
+                    requestRateLimits(); requestAccountUsage()
+                } else if let account = try? OfficialAccountRead.decodeResponse(line) {
+                    if let old = accountFingerprint, old != account.changeFingerprint { invalidateIdentity() }
+                    accountFingerprint = account.changeFingerprint
+                    identity?.authenticationMode = account.mode
+                    identity?.routingFingerprint = account.routingFingerprint
+                    identity?.authGeneration = authGeneration
+                    if let identity { onEvent?(.identity(identity)) }
+                    guard let mode = account.mode else { signedOut(); return }
+                    requestRateLimits()
+                    if mode == "chatgpt" { requestAccountUsage() }
+                    else { onEvent?(.usageState(.authenticationUnsupported)) }
+                } else {
+                    // A malformed identity read cannot certify old data as current.
+                    invalidateIdentity()
+                    onEvent?(.usageState(.invalidResponse))
+                }
+                return
+            }
+            if request.kind == .usage {
+                if let error = header.error {
+                    let failure = UsageFetchState.failure(code: error.code, message: error.message)
+                    if failure == .methodUnsupported { usageUnsupported = true }
+                    if failure == .signedOut { signedOut(); return }
+                    failUsage(failure)
+                } else if var activity = try? AccountTokenUsage.decodeResponse(line) {
+                    activity.identity = identity
+                    usageFailures = 0
+                    retryUsageAfter = .distantPast
+                    onEvent?(.tokenActivity(activity))
+                    onEvent?(.usageState(.live))
+                } else { failUsage(.invalidResponse) }
+                return
+            }
             do {
-                let snapshot = try RateLimitDecoder.decodeResponse(
-                    line,
-                    now: Date(),
-                    sourceVersion: sourceVersion
-                )
+                let snapshot = try RateLimitDecoder.decodeResponse(line, now: Date(), sourceVersion: sourceVersion)
                 backoff.reset()
                 onEvent?(.snapshot(snapshot))
                 onEvent?(.state(.live))
-            } catch let error as RateLimitDecodeError {
-                handleRateLimitError(error)
-            } catch {
-                onEvent?(.state(.offline))
-            }
+            } catch let error as RateLimitDecodeError { handleRateLimitError(error) }
+            catch { onEvent?(.state(.offline)); scheduleRestart() }
+            return
+        }
+
+        if header.method == "account/updated" {
+            invalidateIdentity()
+            requestAccount()
             return
         }
 
@@ -238,7 +359,7 @@ final class CodexAppServerProvider: QuotaProvider {
             notificationRefreshTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(500))
                 guard !Task.isCancelled, let self else { return }
-                while !Task.isCancelled, !self.pendingRateRequests.isEmpty {
+                while !Task.isCancelled, self.hasPending(.quota) {
                     try? await Task.sleep(for: .milliseconds(100))
                 }
                 guard !Task.isCancelled else { return }
@@ -251,49 +372,120 @@ final class CodexAppServerProvider: QuotaProvider {
         switch error {
         case let .remoteError(message):
             let lowered = message.lowercased()
+            if UsageFetchState.failure(code: nil, message: message) == .authenticationUnsupported {
+                onEvent?(.state(.unsupported))
+                onEvent?(.usageState(.authenticationUnsupported))
+                return
+            }
             if lowered.contains("auth") || lowered.contains("login") || lowered.contains("401") {
-                onEvent?(.state(.signedOut))
+                signedOut()
             } else {
                 onEvent?(.state(.offline))
             }
+            // A long-running server can retain a login that was replaced by the
+            // desktop app. A new process reloads the current login from disk.
+            scheduleRestart()
         case .missingCodexBucket, .missingWindows:
             onEvent?(.state(.unsupported))
         case .invalidEnvelope:
-            onEvent?(.state(.offline))
-        }
-    }
-
-    private func requestRateLimits() {
-        guard process?.isRunning == true, isInitialized, pendingRateRequests.isEmpty else { return }
-        let requestID = nextRequestID
-        nextRequestID += 1
-
-        do {
-            try write(RPCRequestFactory.readRateLimits(id: requestID))
-            pendingRateRequests.insert(requestID)
-            timeoutTasks[requestID] = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(10))
-                guard !Task.isCancelled, let self, self.pendingRateRequests.contains(requestID) else {
-                    return
-                }
-                self.pendingRateRequests.remove(requestID)
-                self.timeoutTasks.removeValue(forKey: requestID)
-                self.onEvent?(.state(.offline))
-                self.scheduleRestart()
-            }
-        } catch {
             onEvent?(.state(.offline))
             scheduleRestart()
         }
     }
 
+    private func hasPending(_ kind: RequestKind) -> Bool {
+        pending.values.contains { $0.kind == kind }
+    }
+
+    private func invalidateIdentity() {
+        authGeneration += 1
+        accountFingerprint = nil
+        identity?.authGeneration = authGeneration
+        identity?.authenticationMode = nil
+        identity?.routingFingerprint = nil
+        timeoutTasks.values.forEach { $0.cancel() }
+        timeoutTasks.removeAll()
+        pending.removeAll()
+        onEvent?(.identityInvalidated)
+    }
+
+    private func signedOut() {
+        invalidateIdentity()
+        onEvent?(.state(.signedOut))
+        onEvent?(.usageState(.signedOut))
+    }
+
+    private func failUsage(_ state: UsageFetchState) {
+        usageFailures = min(usageFailures + 1, 6)
+        retryUsageAfter = Date().addingTimeInterval(min(300, 15 * pow(2, Double(usageFailures - 1))))
+        onEvent?(.usageState(state))
+    }
+
+    private func requestAccount() {
+        guard ready() else { return }
+        if accountUnsupported { requestRateLimits(); requestAccountUsage(); return }
+        send(.account)
+    }
+
+    private func requestRateLimits() {
+        guard ready() else { return }
+        send(.quota)
+    }
+
+    private func requestAccountUsage() {
+        guard ready(), !usageUnsupported, Date() >= retryUsageAfter else { return }
+        if let mode = identity?.authenticationMode, mode != "chatgpt" { return }
+        send(.usage)
+    }
+
+    private func ready() -> Bool {
+        guard process?.isRunning == true, isInitialized, restartTask == nil else { return false }
+        // Metadata only; never read or retain credentials.
+        if CredentialsRevision(at: credentialsURL) != credentialsRevision { launch(); return false }
+        return true
+    }
+
+    private func send(_ kind: RequestKind) {
+        guard !hasPending(kind) else { return }
+        let requestID = nextRequestID
+        nextRequestID += 1
+        do {
+            let data: Data
+            switch kind {
+            case .account: data = try RPCRequestFactory.readAccount(id: requestID)
+            case .quota: data = try RPCRequestFactory.readRateLimits(id: requestID)
+            case .usage: data = try RPCRequestFactory.readAccountUsage(id: requestID)
+            }
+            pending[requestID] = PendingRequest(kind: kind, connection: generation, auth: authGeneration)
+            try write(data)
+            if kind == .usage { onEvent?(.usageState(.loading)) }
+            timeoutTasks[requestID] = Task { @MainActor [weak self, requestTimeout] in
+                try? await Task.sleep(for: requestTimeout)
+                guard !Task.isCancelled, let self, let request = self.pending.removeValue(forKey: requestID),
+                      request.connection == self.generation, request.auth == self.authGeneration else { return }
+                self.timeoutTasks.removeValue(forKey: requestID)
+                switch kind {
+                case .usage: self.failUsage(.timedOut)
+                case .account:
+                    self.onEvent?(.usageState(.timedOut))
+                    self.requestRateLimits(); self.requestAccountUsage()
+                case .quota: self.onEvent?(.state(.offline)); self.scheduleRestart()
+                }
+            }
+        } catch {
+            pending.removeValue(forKey: requestID)
+            if kind == .usage { failUsage(.temporarilyUnavailable) }
+            else { onEvent?(.state(.offline)); scheduleRestart() }
+        }
+    }
+
     private func startPolling() {
         pollTask?.cancel()
-        pollTask = Task { @MainActor [weak self] in
+        pollTask = Task { @MainActor [weak self, pollInterval] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(60))
+                try? await Task.sleep(for: pollInterval)
                 guard !Task.isCancelled else { return }
-                self?.requestRateLimits()
+                self?.requestAccount()
             }
         }
     }
@@ -317,6 +509,7 @@ final class CodexAppServerProvider: QuotaProvider {
         // and detach readers once so EOF cannot keep queuing offline events.
         terminateCurrentProcess()
         onEvent?(.state(.offline))
+        onEvent?(.usageState(.offline))
         scheduleRestart()
     }
 
@@ -326,7 +519,7 @@ final class CodexAppServerProvider: QuotaProvider {
         initializationTimeoutTask = nil
         timeoutTasks.values.forEach { $0.cancel() }
         timeoutTasks.removeAll()
-        pendingRateRequests.removeAll()
+        pending.removeAll()
         isInitialized = false
         outputPipe?.fileHandleForReading.readabilityHandler = nil
         errorPipe?.fileHandleForReading.readabilityHandler = nil
@@ -358,16 +551,31 @@ private struct RPCHeader: Decodable {
 }
 
 private struct RPCHeaderError: Decodable {
+    let code: Int?
     let message: String?
 }
 
 private struct InitializeEnvelope: Decodable {
     struct Result: Decodable {
         let userAgent: String?
+        let codexHome: String?
     }
     let result: Result?
 }
 
 private enum ProviderFailure: Error {
     case noInput
+}
+
+private struct CredentialsRevision: Equatable {
+    let modifiedAt: Date?
+    let fileNumber: UInt64?
+    let size: UInt64?
+
+    init?(at url: URL) {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        modifiedAt = attributes[.modificationDate] as? Date
+        fileNumber = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
+        size = (attributes[.size] as? NSNumber)?.uint64Value
+    }
 }

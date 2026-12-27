@@ -28,7 +28,9 @@ public enum RPCRequestFactory {
     public static let allowedOutboundMethods: Set<String> = [
         "initialize",
         "initialized",
-        "account/rateLimits/read"
+        "account/rateLimits/read",
+        "account/read",
+        "account/usage/read"
     ]
 
     public static func initialize(id: Int) throws -> Data {
@@ -57,6 +59,14 @@ public enum RPCRequestFactory {
             "method": "account/rateLimits/read",
             "id": id
         ])
+    }
+
+    public static func readAccountUsage(id: Int) throws -> Data {
+        try encode(["method": "account/usage/read", "id": id])
+    }
+
+    public static func readAccount(id: Int) throws -> Data {
+        try encode(["method": "account/read", "id": id, "params": ["refreshToken": false]])
     }
 
     private static func encode(_ object: [String: Any]) throws -> Data {

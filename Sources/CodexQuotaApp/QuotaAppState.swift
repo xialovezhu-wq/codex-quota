@@ -7,23 +7,71 @@ import CodexQuotaCore
 final class QuotaAppState: ObservableObject {
     @Published private(set) var quotaState: QuotaState = .connecting
     @Published private(set) var snapshot: QuotaSnapshot?
-    @Published private(set) var claudeState: ClaudeUsageState = .connecting
-    @Published private(set) var claudeSnapshot: ClaudeUsageSnapshot?
+    @Published private(set) var areDetailsVisible = false
+    @Published private(set) var isFanPanelVisible = false
+    @Published private(set) var fanInteractionGeneration = 0
+    let fans = FanViewModel()
+    let keyboardCleaning = KeyboardCleaningController()
     @Published var isLocked: Bool
     @Published var isAlwaysOnTop: Bool
     @Published var opacity: Double
     @Published private(set) var isLaunchAtLoginEnabled: Bool
     @Published private(set) var eyeRestPresentation: EyeRestPresentation
-    /// Today's (Beijing time) token usage from local Claude Code / Codex logs; nil until the first scan.
+    /// Today's (Beijing time) token usage from local Codex logs; nil until the first scan.
     @Published private(set) var todayUsage: DailyTokenUsage?
-    @Published private(set) var exchangeRate: ExchangeRate
+    @Published private(set) var dailyAPIBudget: Double?
+    var onEditAPIBudget: (() -> Void)?
+    var displayedBilling: DailyBilling? {
+        guard let usage = todayUsage, usage.day == TokenFormatting.beijingDay(for: Date()), let bill = usage.billing,
+              bill.api.requests > 0 || displayedLocalTally != nil else { return nil }
+        return bill
+    }
 
+    @discardableResult func saveAPIBudget(_ raw: String) -> Bool {
+        let input = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if input.isEmpty {
+            defaults.removeObject(forKey: Key.apiBudgetFen); dailyAPIBudget = nil; return true
+        }
+        guard input.range(of: #"^[0-9]{1,9}(?:\.[0-9]{1,2})?$"#, options: .regularExpression) != nil,
+              let value = Decimal(string: input, locale: Locale(identifier: "en_US_POSIX")) else { return false }
+        let fen = NSDecimalNumber(decimal: value * 100).int64Value
+        defaults.set(fen, forKey: Key.apiBudgetFen)
+        dailyAPIBudget = Double(fen) / 100
+        return true
+    }
+    var displayedLocalTally: TokenTally? {
+        guard let usage = todayUsage, usage.day == TokenFormatting.beijingDay(for: Date()),
+              usage.health.status != .unavailable, usage.health.status != .unknown else { return nil }
+        let awaitingHistory = usage.health.liveSample == true && usage.health.historyCheckedAt == nil
+        if usage.codex.totalTokens == 0 && (usage.health.inProgress || awaitingHistory) { return nil }
+        return usage.codex
+    }
+
+    private var latestFullLocalUsage: DailyTokenUsage?
+    @Published private(set) var usageScanStartedAt: Date?
+    @Published private(set) var lastUsageChangeAt: Date?
+    @Published private(set) var accountUsage: AccountTokenUsage?
+    @Published private(set) var usageFetchState: UsageFetchState = .notRequested
+    @Published private(set) var officialIdentity: OfficialIdentityContext?
+    var accountUsageUnavailable: Bool { ![.notRequested, .loading, .live].contains(usageFetchState) }
+    @Published private(set) var exchangeRate: ExchangeRate
+    @Published private(set) var priceSyncReport: PriceSyncReport?
+    private let priceSync: OfficialPriceSync?
+    var onPriceWarning: ((String?) -> Void)?
+
+    var onPadOnlyChanged: ((Bool) -> Void)?
+    var padOnly: Bool {defaults.bool(forKey:"window.padOnly.v1")}
+    func setPadOnly(_ value:Bool){
+        defaults.set(value,forKey:"window.padOnly.v1")
+        if value {showFanPanel(false);showDetails(false)}
+        onPadOnlyChanged?(value)
+    }
     var onLockChanged: ((Bool) -> Void)?
     var onAlwaysOnTopChanged: ((Bool) -> Void)?
     var onResetPosition: (() -> Void)?
+    var onFanPanelChanged: ((Bool) -> Void)?
 
     private let provider: QuotaProvider
-    private let claudeProvider: ClaudeUsageProvider
     private let usageMonitor: TokenUsageMonitor
     private let exchangeRateProvider: ExchangeRateProvider
     private let launchAtLogin = LaunchAtLoginController()
@@ -33,32 +81,35 @@ final class QuotaAppState: ObservableObject {
     private var staleTask: Task<Void, Never>?
 
     private enum Key {
+        static let apiBudgetFen = "billing.dailyAPIBudgetFen.v1"
         static let snapshot = "quota.snapshot.v1"
-        static let claudeSnapshot = "claude.snapshot.v1"
         static let locked = "window.locked"
         static let alwaysOnTop = "window.alwaysOnTop"
         static let opacity = "window.opacity"
         static let eyeRestSettings = "eyeRest.settings.v1"
         /// The session the user last chose ("running"/"paused"), so a relaunch doesn't silently drop the timer.
         static let eyeRestSession = "eyeRest.session.v1"
+        static let eyeCheckpoint = "eyeRest.clock.v2"
     }
 
     init(
         provider: QuotaProvider = CodexAppServerProvider(),
-        claudeProvider: ClaudeUsageProvider = ClaudeUsageProvider(),
         usageMonitor: TokenUsageMonitor = TokenUsageMonitor(),
+        priceSync: OfficialPriceSync? = nil,
         defaults: UserDefaults = .standard,
         eyeRestClock: any EyeRestClock = SystemEyeRestClock()
     ) {
         let eyeRestSettings = Self.loadEyeRestSettings(from: defaults) ?? EyeRestSettings()
         let eyeRestController = EyeRestController(settings: eyeRestSettings, clock: eyeRestClock)
         self.provider = provider
-        self.claudeProvider = claudeProvider
         self.usageMonitor = usageMonitor
+        self.priceSync = priceSync
+        priceSyncReport = priceSync?.report
         let exchangeRateProvider = ExchangeRateProvider(defaults: defaults)
         self.exchangeRateProvider = exchangeRateProvider
         exchangeRate = exchangeRateProvider.rate
         self.defaults = defaults
+        dailyAPIBudget = (defaults.object(forKey: Key.apiBudgetFen) as? NSNumber).map { $0.doubleValue / 100 }
         self.eyeRestController = eyeRestController
         eyeRestPresentation = eyeRestController.presentation
         isLocked = defaults.object(forKey: Key.locked) as? Bool ?? false
@@ -66,36 +117,58 @@ final class QuotaAppState: ObservableObject {
         let storedOpacity = defaults.object(forKey: Key.opacity) as? Double ?? 0.92
         opacity = min(1, max(0.70, storedOpacity))
         isLaunchAtLoginEnabled = launchAtLogin.isEnabled
-        snapshot = Self.loadSnapshot(from: defaults)
-        if snapshot != nil {
-            quotaState = .stale
-            Self.persistSnapshot(snapshot, to: defaults)
-        }
-        claudeSnapshot = Self.loadClaudeSnapshot(from: defaults)
-        if claudeSnapshot != nil {
-            claudeState = .stale
-        }
+        // Old persistent quota entries lack a verifiable account binding. Never restore them.
+        defaults.removeObject(forKey: Key.snapshot)
+        defaults.removeObject(forKey: "claude.snapshot.v1")
         Self.persistEyeRestSettings(eyeRestSettings, to: defaults)
 
         provider.onEvent = { [weak self] event in
             self?.handle(event)
         }
-        claudeProvider.onEvent = { [weak self] event in
-            self?.handle(event)
+        if let priceSync {
+            usageMonitor.setPricing(priceSync.report.schedule)
+            priceSync.onChange = { [weak self] report in
+                if self?.priceSyncReport?.warning != report.warning {
+                    self?.onPriceWarning?(report.warning)
+                }
+                self?.priceSyncReport = report
+                self?.usageMonitor.setPricing(report.schedule)
+            }
+            priceSync.onNotice = { [weak self] message in
+                self?.eyeRestReminderPresenter.updatePriceNotice(message)
+            }
         }
         usageMonitor.onUpdate = { [weak self] usage in
             guard let self else { return }
-            let current = todayUsage
-            // Republish only when the totals move, not on every scan timestamp.
-            if current?.day != usage.day || current?.claude != usage.claude || current?.codex != usage.codex {
-                todayUsage = usage
+            if todayUsage?.codex.totalTokens != usage.codex.totalTokens {
+                lastUsageChangeAt = usage.scannedAt
             }
+            todayUsage = usage
+            self.priceSync?.observe(usage)
+        }
+        usageMonitor.onHistoryUpdate = { [weak self] audit in
+            self?.latestFullLocalUsage = audit
+            if audit == nil {
+                self?.todayUsage = nil
+                self?.lastUsageChangeAt = nil
+            }
+        }
+        usageMonitor.onScanStateChange = { [weak self] startedAt in
+            self?.usageScanStartedAt = startedAt
         }
         exchangeRateProvider.onUpdate = { [weak self] rate in
             self?.exchangeRate = rate
         }
         eyeRestController.onChange = { [weak self] presentation in
-            self?.eyeRestPresentation = presentation
+            guard let self else { return }
+            let old = self.eyeRestPresentation.phase
+            self.eyeRestPresentation = presentation
+            if old != presentation.phase {
+                if old == .awaiting { self.eyeRestReminderPresenter.clearPrompt() }
+                if let data = self.eyeRestController.checkpoint() {
+                    self.defaults.set(data, forKey: Key.eyeCheckpoint)
+                }
+            }
         }
         eyeRestController.onAutomaticRestPrompt = { [weak self] in
             self?.eyeRestReminderPresenter.presentAutomaticRestPrompt()
@@ -103,6 +176,7 @@ final class QuotaAppState: ObservableObject {
         eyeRestController.onRestFinished = { [weak self] in
             self?.eyeRestReminderPresenter.presentRestFinished()
         }
+        fans.onInteraction = { [weak self] in self?.cancelUsageHoverForFanInteraction() }
     }
 
     deinit {
@@ -110,17 +184,21 @@ final class QuotaAppState: ObservableObject {
     }
 
     func start() {
+        fans.start()
         provider.start()
-        claudeProvider.start()
         usageMonitor.start()
+        priceSync?.start()
         exchangeRateProvider.start()
         eyeRestController.startLifecycle()
+        let checkpoint = defaults.data(forKey: Key.eyeCheckpoint)
         switch defaults.string(forKey: Key.eyeRestSession) {
         case "running":
-            startEyeRest()
+            if checkpoint.map({ eyeRestController.restore($0) }) != true { startEyeRest() }
         case "paused":
-            startEyeRest()
-            pauseEyeRest()
+            if checkpoint.map({ eyeRestController.restore($0) }) != true {
+                startEyeRest()
+                pauseEyeRest()
+            }
         default:
             break
         }
@@ -135,20 +213,25 @@ final class QuotaAppState: ObservableObject {
     }
 
     func stop() {
+        keyboardCleaning.stop()
+        fans.stop()
         staleTask?.cancel()
+        if let data = eyeRestController.checkpoint() { defaults.set(data, forKey: Key.eyeCheckpoint) }
         eyeRestController.stopLifecycle()
         provider.stop()
-        claudeProvider.stop()
         usageMonitor.stop()
+        priceSync?.stop()
         exchangeRateProvider.stop()
     }
 
     func refresh() {
         quotaState = .connecting
         provider.refresh()
-        claudeProvider.refresh()
         usageMonitor.scanNow()
+        priceSync?.networkAvailable()
     }
+
+    func syncPrices() { priceSync?.syncNow() }
 
     func startEyeRest() {
         eyeRestReminderPresenter.prepareAuthorization()
@@ -177,12 +260,13 @@ final class QuotaAppState: ObservableObject {
     private func rememberEyeRestSession() {
         let phase = eyeRestController.presentation.phase
         switch phase {
-        case .focusing, .resting:
+        case .focusing, .awaiting, .resting:
             defaults.set("running", forKey: Key.eyeRestSession)
         case .paused:
             defaults.set("paused", forKey: Key.eyeRestSession)
         case .idle:
             defaults.removeObject(forKey: Key.eyeRestSession)
+            defaults.removeObject(forKey: Key.eyeCheckpoint)
         }
     }
 
@@ -197,7 +281,11 @@ final class QuotaAppState: ObservableObject {
         rememberEyeRestSession()
     }
 
+    var eyeRestTicket: String { eyeRestController.ticket }
+    var eyeReturnSeconds: Int { eyeRestController.returnSeconds }
+
     func screenAwayBegan(reason: EyeRestAwayReason) {
+        keyboardCleaning.stop()
         eyeRestController.screenAwayBegan(reason: reason)
     }
 
@@ -207,6 +295,7 @@ final class QuotaAppState: ObservableObject {
 
     func setLocked(_ locked: Bool) {
         isLocked = locked
+        if locked { showDetails(false) }
         defaults.set(locked, forKey: Key.locked)
         onLockChanged?(locked)
     }
@@ -240,22 +329,13 @@ final class QuotaAppState: ObservableObject {
     }
 
     var displayWindow: QuotaWindow? {
-        guard let snapshot, !snapshot.hasExpiredLimit() else { return nil }
+        guard quotaState != .signedOut, let snapshot, !snapshot.hasExpiredLimit() else { return nil }
         return snapshot.limitingWindow
     }
 
     var isDataStale: Bool {
         guard let snapshot else { return true }
-        return snapshot.isStale() || quotaState == .stale || quotaState == .offline
-    }
-
-    var displayClaudeSnapshot: ClaudeUsageSnapshot? {
-        claudeSnapshot?.refreshedForElapsedResets()
-    }
-
-    var isClaudeDataStale: Bool {
-        guard let claudeSnapshot else { return true }
-        return claudeSnapshot.isStale() || claudeState == .stale || claudeState == .offline
+        return snapshot.isStale() || quotaState != .live
     }
 
     #if DEBUG
@@ -266,43 +346,52 @@ final class QuotaAppState: ObservableObject {
         claude: ClaudeUsageSnapshot?,
         claudeState: ClaudeUsageState,
         eyeRest: EyeRestPresentation? = nil,
-        todayUsage: DailyTokenUsage? = nil
+        todayUsage: DailyTokenUsage? = nil,
+        accountUsage: AccountTokenUsage? = nil,
+        usageState: UsageFetchState? = nil,
+        priceWarning: String? = nil
     ) {
         snapshot = codex
         quotaState = codexState
-        claudeSnapshot = claude
-        self.claudeState = claudeState
         if let eyeRest { eyeRestPresentation = eyeRest }
         self.todayUsage = todayUsage
+        self.accountUsage = accountUsage
+        if let priceWarning { priceSyncReport = PriceSyncReport(warning: priceWarning) }
+        usageFetchState = usageState ?? (accountUsage == nil ? .notRequested : .live)
         exchangeRate = .fallback
     }
     #endif
-
-    private func handle(_ event: ClaudeProviderEvent) {
-        switch event {
-        case let .snapshot(newSnapshot):
-            claudeSnapshot = newSnapshot
-            claudeState = .live
-            persistClaude(newSnapshot)
-        case let .state(newState):
-            // Keep showing the last numbers while reconnecting or offline, but never after sign-out.
-            if claudeSnapshot != nil, newState == .offline || newState == .unsupported {
-                claudeState = .stale
-            } else if claudeSnapshot != nil, newState == .connecting, claudeState == .live {
-                return
-            } else {
-                claudeState = newState
-            }
-        }
-    }
 
     private func handle(_ event: ProviderEvent) {
         switch event {
         case let .snapshot(newSnapshot):
             snapshot = newSnapshot
             quotaState = .live
-            persist(newSnapshot)
+
+        case let .tokenActivity(activity):
+            accountUsage = activity
+            usageFetchState = .live
+        case let .usageState(value):
+            usageFetchState = value
+        case let .identity(value):
+            officialIdentity = value
+        case .identityInvalidated:
+            snapshot = nil
+            accountUsage = nil
+            officialIdentity = nil
+            usageFetchState = .notRequested
+            quotaState = .connecting
+        case let .configurationHome(home):
+            usageMonitor.setConfigurationHome(home)
+            priceSync?.setCatalogHome(home)
         case let .state(newState):
+            if newState == .signedOut {
+                snapshot = nil
+                accountUsage = nil
+                officialIdentity = nil
+                usageFetchState = .signedOut
+            }
+            if newState == .offline { usageFetchState = .offline }
             if newState == .offline, snapshot != nil {
                 quotaState = .stale
             } else {
@@ -312,9 +401,6 @@ final class QuotaAppState: ObservableObject {
     }
 
     private func updateFreshness() {
-        if let claudeSnapshot, claudeSnapshot.isStale(), claudeState == .live {
-            claudeState = .stale
-        }
         guard let snapshot else { return }
         if snapshot.hasExpiredLimit() {
             quotaState = .connecting
@@ -324,47 +410,31 @@ final class QuotaAppState: ObservableObject {
         }
     }
 
-    private func persist(_ snapshot: QuotaSnapshot) {
-        Self.persistSnapshot(snapshot, to: defaults)
+    func showDetails(_ visible: Bool) {
+        let value = visible && !isLocked && !isFanPanelVisible
+        guard value != areDetailsVisible else { return }
+        areDetailsVisible = value
     }
 
-    private static func persistSnapshot(_ snapshot: QuotaSnapshot?, to defaults: UserDefaults) {
-        guard let snapshot else { return }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .secondsSince1970
-        if let data = try? encoder.encode(PersistedQuotaSnapshot(snapshot: snapshot)) {
-            defaults.set(data, forKey: Key.snapshot)
-        }
+    func cancelUsageHoverForFanInteraction() {
+        fanInteractionGeneration &+= 1
+        showDetails(false)
     }
 
-    private static func loadSnapshot(from defaults: UserDefaults) -> QuotaSnapshot? {
-        guard let data = defaults.data(forKey: Key.snapshot) else { return nil }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .secondsSince1970
-        let snapshot: QuotaSnapshot
-        if let persisted = try? decoder.decode(PersistedQuotaSnapshot.self, from: data) {
-            snapshot = persisted.snapshot
-        } else if let legacy = try? decoder.decode(QuotaSnapshot.self, from: data) {
-            snapshot = legacy
-        } else {
-            return nil
-        }
-        return snapshot.hasExpiredLimit() ? nil : snapshot
+    func showFanPanel(_ visible: Bool = true) {
+        cancelUsageHoverForFanInteraction()
+        isFanPanelVisible = visible
+        onFanPanelChanged?(visible)
     }
 
-    private func persistClaude(_ snapshot: ClaudeUsageSnapshot) {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .secondsSince1970
-        if let data = try? encoder.encode(snapshot) {
-            defaults.set(data, forKey: Key.claudeSnapshot)
-        }
-    }
+    func rebuildLocalUsage() { usageMonitor.rebuild() }
 
-    private static func loadClaudeSnapshot(from defaults: UserDefaults) -> ClaudeUsageSnapshot? {
-        guard let data = defaults.data(forKey: Key.claudeSnapshot) else { return nil }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .secondsSince1970
-        return try? decoder.decode(ClaudeUsageSnapshot.self, from: data)
+    func copyUsageDiagnostic() {
+        let report = UsageDiagnosticReport(quota: snapshot, usage: accountUsage, usageState: usageFetchState,
+            identity: officialIdentity, local: todayUsage, exchangeRate: exchangeRate, fullAudit: latestFullLocalUsage)
+        guard let data = try? report.json(), let text = String(data: data, encoding: .utf8) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     private static func persistEyeRestSettings(_ settings: EyeRestSettings, to defaults: UserDefaults) {
@@ -376,43 +446,5 @@ final class QuotaAppState: ObservableObject {
     private static func loadEyeRestSettings(from defaults: UserDefaults) -> EyeRestSettings? {
         guard let data = defaults.data(forKey: Key.eyeRestSettings) else { return nil }
         return try? JSONDecoder().decode(EyeRestSettings.self, from: data)
-    }
-}
-
-private struct PersistedQuotaSnapshot: Codable {
-    let windows: [PersistedQuotaWindow]
-    let fetchedAt: Date
-
-    init(snapshot: QuotaSnapshot) {
-        windows = snapshot.windows.map(PersistedQuotaWindow.init)
-        fetchedAt = snapshot.fetchedAt
-    }
-
-    var snapshot: QuotaSnapshot {
-        QuotaSnapshot(
-            bucketID: "codex",
-            windows: windows.enumerated().map { index, window in
-                QuotaWindow(
-                    id: "cached-\(index)",
-                    remainingPercent: window.remainingPercent,
-                    durationMinutes: window.durationMinutes,
-                    resetsAt: window.resetsAt
-                )
-            },
-            fetchedAt: fetchedAt,
-            sourceVersion: "cache-v1"
-        )
-    }
-}
-
-private struct PersistedQuotaWindow: Codable {
-    let remainingPercent: Int
-    let durationMinutes: Int
-    let resetsAt: Date
-
-    init(_ window: QuotaWindow) {
-        remainingPercent = window.remainingPercent
-        durationMinutes = window.durationMinutes
-        resetsAt = window.resetsAt
     }
 }
