@@ -193,6 +193,15 @@ func runClaudeUsageTests() throws {
     }
 
     let utc = TimeZone(secondsFromGMT: 0)!
+    for (seconds, label) in [(60.0, "即将重置"), (60.01, "2分钟后"), (3599, "1小时后"),
+                             (3600, "1小时后"), (86_399, "24小时后")] {
+        try expect(QuotaFormatting.compactResetLabel(for: now.addingTimeInterval(seconds), now: now) == label,
+                   "compact relative reset at \(seconds) seconds")
+    }
+    let tomorrow = now.addingTimeInterval(86_400)
+    let weekday = QuotaFormatting.compactResetLabel(for: tomorrow, now: now)
+    try expect(weekday + " 重置" == QuotaFormatting.resetLabel(for: tomorrow, now: now),
+               "at a full day the compact label has weekday and time without the suffix")
     try expect(QuotaFormatting.compactResetLabel(for: now.addingTimeInterval(30), now: now, timeZone: utc) == "即将重置", "reset imminent")
     try expect(QuotaFormatting.compactResetLabel(for: now.addingTimeInterval(25 * 60), now: now, timeZone: utc) == "25分钟后", "reset minutes")
     try expect(QuotaFormatting.compactResetLabel(for: now.addingTimeInterval(2 * 3600 + 5 * 60), now: now, timeZone: utc) == "2小时5分后", "reset hours")

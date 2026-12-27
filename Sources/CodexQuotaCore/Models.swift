@@ -93,15 +93,33 @@ public enum QuotaFormatting {
     // the new zone take the uncached path instead of reusing the old snapshot.
     private static let labelZone = TimeZone.current
     private static let labelLocale = Locale(identifier: "zh_CN")
-    private static let sameDayLabel = labelFormatter(sameDay: true, locale: labelLocale, timeZone: labelZone)
-    private static let otherDayLabel = labelFormatter(sameDay: false, locale: labelLocale, timeZone: labelZone)
+    enum ResetStyle: String {
+        case sameDay = "HH:mm' 重置'"
+        case otherDay = "EEE HH:mm' 重置'"
+        case compact = "EEE HH:mm"
+    }
 
-    private static func labelFormatter(sameDay: Bool, locale: Locale, timeZone: TimeZone) -> DateFormatter {
+    private static let sameDayLabel = labelFormatter(.sameDay, locale: labelLocale, timeZone: labelZone)
+    private static let otherDayLabel = labelFormatter(.otherDay, locale: labelLocale, timeZone: labelZone)
+    private static let compactLabel = labelFormatter(.compact, locale: labelLocale, timeZone: labelZone)
+
+    private static func labelFormatter(_ style: ResetStyle, locale: Locale, timeZone: TimeZone) -> DateFormatter {
         let formatter = DateFormatter()
         formatter.locale = locale
         formatter.timeZone = timeZone
-        formatter.dateFormat = sameDay ? "HH:mm' 重置'" : "EEE HH:mm' 重置'"
+        formatter.dateFormat = style.rawValue
         return formatter
+    }
+
+    static func resetText(for date: Date, style: ResetStyle, locale: Locale, timeZone: TimeZone) -> String {
+        guard locale == labelLocale && timeZone == labelZone else {
+            return labelFormatter(style, locale: locale, timeZone: timeZone).string(from: date)
+        }
+        switch style {
+        case .sameDay: return sameDayLabel.string(from: date)
+        case .otherDay: return otherDayLabel.string(from: date)
+        case .compact: return compactLabel.string(from: date)
+        }
     }
 
     public static func resetLabel(
@@ -114,9 +132,6 @@ public enum QuotaFormatting {
         var localCalendar = calendar
         localCalendar.timeZone = timeZone
         let sameDay = localCalendar.isDate(date, inSameDayAs: now)
-        if locale == labelLocale && timeZone == labelZone {
-            return (sameDay ? sameDayLabel : otherDayLabel).string(from: date)
-        }
-        return labelFormatter(sameDay: sameDay, locale: locale, timeZone: timeZone).string(from: date)
+        return resetText(for: date, style: sameDay ? .sameDay : .otherDay, locale: locale, timeZone: timeZone)
     }
 }

@@ -142,10 +142,6 @@ extension QuotaFormatting {
             let rest = minutes % 60
             return rest == 0 ? "\(hours)小时后" : "\(hours)小时\(rest)分后"
         }
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        formatter.timeZone = timeZone
-        formatter.dateFormat = "EEE HH:mm"
-        return formatter.string(from: date)
+        return resetText(for: date, style: .compact, locale: locale, timeZone: timeZone)
     }
 }
