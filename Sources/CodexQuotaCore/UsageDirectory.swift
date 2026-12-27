@@ -12,28 +12,47 @@ enum UsageDirectory {
     }
 
     static func files(in root: TokenUsageScanner.Root, since start: Date) -> [(String, UInt64)]? {
-        // Read one level at a time. Each worker has its own scratch storage
-        // and publishes complete directories to independent result slots.
-        let limit = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 8))
+        // More concurrent metadata reads can increase kernel CPU time without
+        // reducing the scan latency. Bound both the workers and their buffers.
+        let limit = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 4))
         var level = [root.directory]
         var tree: [URL: [Entry]] = [:]
         while !level.isEmpty {
             let directories = level
             let workers = min(limit, directories.count)
-            let results = directories.map { _ in OSAllocatedUnfairLock<[Entry]?>(initialState: nil) }
-            DispatchQueue.concurrentPerform(iterations: workers) { worker in
+            let next = OSAllocatedUnfairLock(initialState: 0)
+            let results = OSAllocatedUnfairLock(initialState: [[Entry]?](repeating: nil, count: directories.count))
+            @Sendable func readBatch() {
                 let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 128 * 1024, alignment: 8)
                 defer { buffer.deallocate() }
-                for i in stride(from: worker, to: directories.count, by: workers) {
+                var batch: [(Int, [Entry])] = []
+                while true {
+                    // Claim one directory at a time so a large project cannot
+                    // hold up unrelated work assigned to the same worker.
+                    let i = next.withLock { index in
+                        defer { index += 1 }
+                        return index
+                    }
+                    guard i < directories.count else { break }
                     var entries: [Entry] = []
                     guard list(directories[i], root: root, start: start, buffer: buffer, into: &entries) else { return }
-                    results[i].withLock { [entries] in $0 = entries }
+                    batch.append((i, entries))
+                }
+                results.withLock { [batch] slots in
+                    for (i, entries) in batch { slots[i] = entries }
                 }
             }
+            if workers == 1 {
+                readBatch()
+            } else {
+                DispatchQueue.concurrentPerform(iterations: workers) { _ in readBatch() }
+            }
+
+            let completed = results.withLock { $0 }
             level = []
             for (i, directory) in directories.enumerated() {
                 // No cursor has advanced if a worker failed. Retry the whole root via Foundation.
-                guard let entries = results[i].withLock({ $0 }) else { return nil }
+                guard let entries = completed[i] else { return nil }
                 tree[directory] = entries
                 for case let .directory(child) in entries { level.append(child) }
             }
