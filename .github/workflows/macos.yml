@@ -18,15 +18,20 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         if: "${{ !cancelled() }}"
         with:
-          ref: 82ef537b6bce31aefa9e5feeb9ef1259e679de02
-          path: stderr
+          ref: 4663be1437c64d7390fd6eb182e9b9172a5bbb00
+          path: stdout
           persist-credentials: false
-      - name: Verify stderr at 82ef537b
+      - name: Verify stdout at 4663be14
         if: "${{ !cancelled() }}"
-        working-directory: stderr
+        working-directory: stdout
         shell: bash
         run: |
           set -eo pipefail
-          zsh Scripts/test-app-lifecycle.sh | tee "$RUNNER_TEMP/stderr.log"
-          grep -Fxq 'PASS: stderr closure' "$RUNNER_TEMP/stderr.log"
-          test "$(grep -c '^PASS:' "$RUNNER_TEMP/stderr.log")" -eq 6
+          swift run -j 2 CodexQuotaTests | tee "$RUNNER_TEMP/core.log"
+          grep -Eq '^PASS: [1-9][0-9]* checks$' "$RUNNER_TEMP/core.log"
+          zsh Scripts/test-app-lifecycle.sh | tee "$RUNNER_TEMP/lifecycle.log"
+          grep -Fxq 'PASS: stderr closure' "$RUNNER_TEMP/lifecycle.log"
+          grep -Fxq 'PASS: EOF cleanup' "$RUNNER_TEMP/lifecycle.log"
+          test "$(grep -c '^PASS:' "$RUNNER_TEMP/lifecycle.log")" -eq 6
+          zsh Scripts/test-fake-server.sh | tee "$RUNNER_TEMP/rpc.log"
+          grep -Fq 'PASS: fragmented JSONL' "$RUNNER_TEMP/rpc.log"
