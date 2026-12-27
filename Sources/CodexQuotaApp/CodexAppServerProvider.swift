@@ -113,6 +113,15 @@ final class CodexAppServerProvider: QuotaProvider {
         outputPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             outputReadLock.lock()
             let data = handle.availableData
+            if data.isEmpty {
+                // Stop repeated EOF callbacks before the main queue can drain.
+                // A callback already waiting on the lock may arrive after detachment.
+                guard handle.readabilityHandler != nil else {
+                    outputReadLock.unlock()
+                    return
+                }
+                handle.readabilityHandler = nil
+            }
             DispatchQueue.main.async { [weak self] in
                 self?.consumeStdout(data, generation: activeGeneration)
             }
