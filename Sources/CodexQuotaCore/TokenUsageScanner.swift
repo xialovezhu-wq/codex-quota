@@ -601,7 +601,7 @@ public final class TokenUsageScanner {
         let fd = file.fileDescriptor
         var last: UInt8 = 0
         guard pread(fd, &last, 1, off_t(end - 1)) == 1, last != 10 else { return 0 }
-        var scratch = Data(count: 256 << 10)
+        var scratch = Data(count: 1 << 20)
         return try scratch.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
             guard let base = bytes.baseAddress else { return 0 }
             var upper = end
