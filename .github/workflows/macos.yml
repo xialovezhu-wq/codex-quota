@@ -1,49 +1,39 @@
 name: macOS tests
 on:
+  pull_request:
   push:
     branches: [ci/macos-verified]
-  pull_request:
-    branches: [main, audit/source-1.23.1]
 permissions:
   contents: read
 concurrency:
-  group: tests-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CODEX_QUOTA_DISABLE_FANS: "1"
 jobs:
-  tests:
+  core:
     runs-on: macos-26
-    timeout-minutes: 20
-    env:
-      CODEX_QUOTA_DISABLE_FANS: "1"
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
       - run: swift --version
       - run: swift run CodexQuotaTests
-      - run: zsh Scripts/test-app-lifecycle.sh
-      - run: zsh Scripts/test-fake-server.sh
       - run: zsh Scripts/test-fan-helper.sh
-  historical-baseline:
-    if: github.event_name == 'push'
+  lifecycle:
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 0210fbbf7749cb73bdfdcde36a78b46fe15a6f90
           persist-credentials: false
-      - name: Measure the previously published suite on an isolated runner
+      - name: Lifecycle and external server
         shell: bash
+        env:
+          CODEX_QUOTA_EXTERNAL_FAKE: ${{ github.workspace }}/Tests/FakeAppServer/fake_app_server.py
+          CODEX_QUOTA_FAKE_AUDIT: ${{ runner.temp }}/methods.txt
         run: |
-          failures=0
-          for i in {1..10}; do
-            echo "::group::Trial $i"
-            start=$SECONDS
-            swift run CodexQuotaTests || failures=$((failures + 1))
-            zsh Scripts/test-app-lifecycle.sh || failures=$((failures + 1))
-            zsh Scripts/test-fake-server.sh || failures=$((failures + 1))
-            echo "Trial $i elapsed $((SECONDS - start))s. Cumulative failures $failures"
-            echo "::endgroup::"
-          done
-          test "$failures" -eq 0
+          zsh Scripts/test-app-lifecycle.sh | tee "$RUNNER_TEMP/lifecycle.log"
+          grep -Fxq 'PASS: idle/paused' "$RUNNER_TEMP/lifecycle.log"
+          grep -Fxq 'PASS: external fake' "$RUNNER_TEMP/lifecycle.log"
